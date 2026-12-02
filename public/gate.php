@@ -60,22 +60,33 @@ if (empty($_SESSION['uid'])) {
     ?><!doctype html>
 <html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex"><title>BackTestPro – Anmelden</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
-body{margin:0;min-height:100vh;display:grid;place-items:center;background:#080c1a;color:#e5e9f5;font:15px/1.4 system-ui,sans-serif}
-form{width:min(320px,90vw);display:grid;gap:12px;padding:28px;border-radius:12px;background:#111733;box-shadow:0 8px 30px #0006}
-h1{margin:0 0 4px;font-size:20px}p{margin:0;color:#9aa3c0;font-size:13px}
-input{padding:10px;border-radius:8px;border:1px solid #2a335c;background:#0b1026;color:inherit;font:inherit}
-button{padding:10px;border:0;border-radius:8px;background:#4f7cff;color:#fff;font:inherit;font-weight:600;cursor:pointer}
-.err{color:#ff7b7b}
+/* gleiches Aussehen wie die Anmeldung im Tradejournal */
+:root{--paper:#eef1f4;--surface:#fff;--ink:#1b2632;--muted:#5d6a77;--line:#d6dde4;--indigo:#3346a8;--loss:#b3363b;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--paper:#141a21;--surface:#1b232c;--ink:#e5eaef;--muted:#9aa7b4;--line:#2c3742;--indigo:#93a0f2;--loss:#f07478;color-scheme:dark}}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--paper);color:var(--ink);font-family:'Barlow',system-ui,sans-serif;font-size:15px;line-height:1.45}
+.login{min-height:100vh;display:grid;place-items:center;padding:16px}
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:8px}
+.login form{width:min(360px,100%);padding:24px;display:grid;gap:14px}
+.login h1{margin:0;font-size:1.4rem}
+.field{display:grid;gap:4px;font-size:.85rem;color:var(--muted)}
+.input{border:1px solid var(--line);background:var(--surface);color:var(--ink);border-radius:4px;padding:6px 8px;font:inherit;width:100%}
+.btn{border:1px solid var(--indigo);background:var(--indigo);color:#fff;border-radius:4px;padding:7px 14px;cursor:pointer;font:inherit;font-weight:500}
+.loss{color:var(--loss);margin:0}
 </style></head><body>
-<form method="post" action="./">
-  <h1>BackTestPro</h1><p>Anmeldung mit deinem Tradejournal-Zugang</p>
-  <?php if ($error): ?><div class="err"><?= $h($error) ?></div><?php endif; ?>
-  <input name="username" placeholder="Benutzername" autocomplete="username" required autofocus>
-  <input name="password" type="password" placeholder="Passwort" autocomplete="current-password" required>
+<div class="login">
+<form class="panel" method="post" action="./">
+  <h1>BackTestPro</h1>
+  <label class="field">Benutzername<input class="input" name="username" autocomplete="username" required autofocus></label>
+  <label class="field">Passwort<input class="input" name="password" type="password" autocomplete="current-password" required></label>
+  <?php if ($error): ?><p class="loss" role="alert"><?= $h($error) ?></p><?php endif; ?>
   <input type="hidden" name="csrf" value="<?= $h($_SESSION['csrf']) ?>">
-  <button>Anmelden</button>
-</form></body></html><?php
+  <button class="btn">Anmelden</button>
+</form>
+</div></body></html><?php
     exit;
 }
 session_write_close();
