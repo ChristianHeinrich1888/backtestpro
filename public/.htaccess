@@ -1,0 +1,16 @@
+# BackTestPro: Jeder Aufruf läuft über gate.php, das den Tradejournal-Login prüft.
+Options -Indexes
+DirectoryIndex gate.php
+
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteCond %{HTTPS} !=on
+  RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
+  RewriteRule ^gate\.php$ - [L]
+  RewriteRule ^(.*)$ gate.php?f=$1 [L,QSA]
+</IfModule>
+
+# Ohne mod_rewrite lieber alles sperren als ungeschützt ausliefern
+<IfModule !mod_rewrite.c>
+  Require all denied
+</IfModule>

@@ -42,9 +42,11 @@ Repo `Tradejournal` → Settings → Secrets and variables → Actions → `STRA
 
 3. Actions → "Website veröffentlichen (Strato)" → "Run workflow". Grüner Haken = fertig.
 
-## 5. Passwortschutz für BackTestPro
-Strato → Verzeichnisschutz → Ordner `/christian-heinrich.me/invest` → Benutzer und Passwort anlegen.
-Gilt nur für BackTestPro. Spätere Uploads lassen ihn unangetastet.
+## 5. Login
+Nichts einzurichten. BackTestPro nutzt den Login des Tradejournals (`gate.php` + `.htaccess` im Ordner `invest`):
+gleiche Benutzer, gleiches Passwort, gleiche Sitzung. Wer im Tradejournal angemeldet ist, kommt direkt hinein.
+Abmelden: https://christian-heinrich.me/invest/?logout
+Voraussetzung: `invest` und `tradejournal` liegen nebeneinander im selben Ordner.
 
 ## 6. Nach dem Umzug prüfen
 - https://christian-heinrich.me/tradejournal öffnen und einmal neu anmelden.
