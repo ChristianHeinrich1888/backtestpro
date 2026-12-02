@@ -1,4 +1,13 @@
-name: Website veröffentlichen
+name: Website veröffentlichen (Strato)
+
+# Baut BackTestPro und lädt es per SFTP in seinen Ordner auf Strato,
+# z. B. /christian-heinrich.me/invest -> https://christian-heinrich.me/invest
+# Einmalig nötig (Settings -> Secrets and variables -> Actions -> New repository secret),
+# dieselben Werte wie im Tradejournal-Repo, nur der Pfad ist anders:
+#   STRATO_SFTP_HOST      z. B. 50xxxxxx03.ssh.w2.strato.hosting
+#   STRATO_SFTP_USER      SFTP-Benutzername
+#   STRATO_SFTP_PASSWORD  SFTP-Passwort
+#   STRATO_SFTP_PATH      Zielordner, z. B. /christian-heinrich.me/invest
 
 on:
   push:
@@ -7,15 +16,13 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
-  group: pages
-  cancel-in-progress: true
+  group: deploy-strato
+  cancel-in-progress: false
 
 jobs:
-  build:
+  deploy:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,16 +32,28 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: dist
 
-  deploy:
-    needs: build
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - id: deployment
-        uses: actions/deploy-pages@v4
+      - name: Zugangsdaten prüfen
+        env:
+          H: ${{ secrets.STRATO_SFTP_HOST }}
+          U: ${{ secrets.STRATO_SFTP_USER }}
+          P: ${{ secrets.STRATO_SFTP_PASSWORD }}
+          D: ${{ secrets.STRATO_SFTP_PATH }}
+        run: |
+          for v in H U P D; do [ -n "${!v}" ] || { echo "::error::Secret fehlt (STRATO_SFTP_HOST/USER/PASSWORD/PATH unter Settings -> Secrets anlegen)"; exit 1; }; done
+          # Schutz: niemals ins Hauptverzeichnis oder direkt in den Tradejournal-Ordner laden
+          P2="${D%/}"
+          case "$P2" in
+            ""|"/"|"."|*/tradejournal|tradejournal) echo "::error::STRATO_SFTP_PATH muss ein eigener Ordner für BackTestPro sein, z. B. /christian-heinrich.me/invest"; exit 1;;
+          esac
+
+      - name: Hochladen (SFTP)
+        env:
+          H: ${{ secrets.STRATO_SFTP_HOST }}
+          U: ${{ secrets.STRATO_SFTP_USER }}
+          P: ${{ secrets.STRATO_SFTP_PASSWORD }}
+          D: ${{ secrets.STRATO_SFTP_PATH }}
+        run: |
+          sudo apt-get -qq update && sudo apt-get -qq install -y lftp >/dev/null
+          # Ohne --delete: die .htaccess vom Strato-Verzeichnisschutz bleibt erhalten.
+          lftp -u "$U,$P" "sftp://$H" -e "set sftp:auto-confirm yes; set net:max-retries 2; set net:timeout 30; mkdir -p -f '$D'; mirror -R --verbose=1 --no-perms dist/ '$D'; bye"
