@@ -68,37 +68,52 @@ let A=BASE_A;
 const setCustomAssets=list=>{A=[...BASE_A,...list.map(a=>a.h?{...a,hFirst:Object.keys(a.h).sort()[0]}:a)];};
 // CSV mit Kursen einlesen (Yahoo, Investing.com, onvista, eigene Listen): Datum + Kurs je Zeile.
 // Ergebnis: Monatsrenditen {"YYYY-MM": r} aus dem jeweils letzten Kurs des Monats.
-function parseNum(x){x=String(x).trim().replace(/["'\s€$%]/g,"");if(!x)return NaN;
-  const lc=x.lastIndexOf(","),ld=x.lastIndexOf(".");
-  if(lc>-1&&ld>-1)x=lc>ld?x.replace(/\./g,"").replace(",","."):x.replace(/,/g,"");
-  else if(lc>-1)x=/^-?\d{1,3}(,\d{3})+$/.test(x)?x.replace(/,/g,""):x.replace(",",".");
-  else if(/^-?\d{1,3}(\.\d{3}){2,}$/.test(x))x=x.replace(/\./g,"");
-  return parseFloat(x);}
-function parseDate(x){x=String(x).trim().replace(/"/g,"");let m;
+// Zahlenformat wird für die ganze Spalte bestimmt ("de": 1.234,56 · "en": 1,234.56),
+// damit z. B. "23,456" nicht je Zeile anders gelesen wird.
+function numLocale(vals,sep){let de=0,en=0;
+  for(let x of vals){x=String(x).trim().replace(/["'\s€$%]/g,"");const lc=x.lastIndexOf(","),ld=x.lastIndexOf(".");
+    if(lc>-1&&ld>-1){lc>ld?de++:en++;continue;}
+    if(lc>-1&&!/,\d{3}$/.test(x))de++;
+    if(ld>-1&&!/\.\d{3}$/.test(x))en++;}
+  return de>en?"de":en>de?"en":(sep===";"?"de":"en");}
+function parseNum(x,loc){x=String(x).trim().replace(/["'\s€$%]/g,"");if(!x)return NaN;
+  x=loc==="de"?x.replace(/\./g,"").replace(",","."):x.replace(/,/g,"");
+  return /^-?\d+(\.\d+)?$/.test(x)?parseFloat(x):NaN;}
+// Datumsformat ebenfalls für die ganze Spalte (Tag/Monat vs. Monat/Tag bei "03/04/2020")
+function dateOrder(vals,sep){let dm=0,md=0;for(const v of vals){const m=String(v).trim().replace(/"/g,"").match(/^(\d{1,2})\/(\d{1,2})\/\d{4}/);if(!m)continue;if(+m[1]>12)dm++;if(+m[2]>12)md++;}
+  return dm>md?"dm":md>dm?"md":(sep===";"?"dm":"md");}
+function parseDate(x,ord="dm"){x=String(x).trim().replace(/"/g,"");let m;
   if((m=x.match(/^(\d{4})-(\d{1,2})(?:-(\d{1,2}))?/)))return[+m[1],+m[2],+(m[3]||28)];
   if((m=x.match(/^(\d{1,2})\.(\d{1,2})\.(\d{2,4})/)))return[+m[3]<100?2000+ +m[3]:+m[3],+m[2],+m[1]];
-  if((m=x.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/))){let a=+m[1],b=+m[2];return a>12?[+m[3],b,a]:[+m[3],a,b];}
+  if((m=x.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/)))return ord==="dm"?[+m[3],+m[2],+m[1]]:[+m[3],+m[1],+m[2]];
   if((m=x.match(/^(\d{1,2})\/(\d{4})$/)))return[+m[2],+m[1],28];
   return null;}
+// Spalten aufteilen, Anführungszeichen beachten ("1,23" bei Komma als Trenner)
+function splitCsv(l,sep){const out=[];let cur="",q=false;for(const ch of l){if(ch==='"'){q=!q;continue;}if(ch===sep&&!q){out.push(cur);cur="";}else cur+=ch;}out.push(cur);return out;}
 function parsePriceCsv(text){
-  const lines=text.replace(/^\uFEFF/,"").split(/\r?\n/).filter(l=>l.trim());
+  const lines=text.replace(/^﻿/,"").split(/\r?\n/).filter(l=>l.trim());
   if(lines.length<3)throw new Error("Die Datei enthält zu wenige Zeilen.");
-  const sep=[";","\t",","].map(c=>[c,lines.slice(0,5).reduce((n,l)=>n+l.split(c).length-1,0)]).sort((a,b)=>b[1]-a[1])[0][0];
-  const head=lines[0].split(sep).map(h=>h.trim().replace(/"/g,"").toLowerCase());
-  const hasHead=!parseDate(lines[0].split(sep)[0]);
+  const sep=[";","\t",","].map(c=>[c,lines.slice(0,5).reduce((n,l)=>n+splitCsv(l,c).length-1,0)]).sort((a,b)=>b[1]-a[1])[0][0];
+  const rowsRaw=lines.map(l=>splitCsv(l,sep));
+  const head=rowsRaw[0].map(h=>h.trim().toLowerCase());
+  const hasHead=!parseDate(rowsRaw[0][0]);
   let col=1;
   if(hasHead){const pref=["adj close","adj. close","schlusskurs","schluss","close","zuletzt","kurs","price","preis","nav","value","wert"];
     for(const p of pref){const i=head.findIndex(h=>h===p||h.startsWith(p));if(i>0){col=i;break;}}}
+  const body=rowsRaw.slice(hasHead?1:0);
+  const loc=numLocale(body.map(c=>c[col]||""),sep),dord=dateOrder(body.map(c=>c[0]),sep);
   const byMonth={};let rows=0;
-  for(const l of lines.slice(hasHead?1:0)){const c=l.split(sep);const d=parseDate(c[0]);const v=parseNum(c[col]);
+  for(const c of body){const d=parseDate(c[0],dord);const v=parseNum(c[col]||"",loc);
     if(!d||!(v>0))continue;rows++;const k=d[0]+"-"+String(d[1]).padStart(2,"0");
     const ord=d[0]*400+d[1]*32+d[2];if(!byMonth[k]||ord>=byMonth[k].o)byMonth[k]={o:ord,v};}
   const keys=Object.keys(byMonth).sort();
   if(keys.length<13)throw new Error("Zu wenige Monate erkannt ("+keys.length+"). Erwartet wird je Zeile: Datum und Kurs.");
-  const h={};for(let i=1;i<keys.length;i++){const r=byMonth[keys[i]].v/byMonth[keys[i-1]].v-1;h[keys[i]]=Math.round(r*1e6)/1e6;}
-  const rs=Object.values(h),mean=rs.reduce((a,b)=>a+b,0)/rs.length,sd=Math.sqrt(rs.reduce((a,b)=>a+(b-mean)**2,0)/rs.length);
+  const h={};for(let i=1;i<keys.length;i++){const r=byMonth[keys[i]].v/byMonth[keys[i-1]].v-1;
+    if(r>2||r<-.8)throw new Error(`Unplausibler Sprung im ${keys[i]}: ${byMonth[keys[i-1]].v} → ${byMonth[keys[i]].v}. Bitte Datei oder Zahlenformat prüfen.`);
+    h[keys[i]]=Math.round(r*1e6)/1e6;}
+  const rs=Object.values(h),mean=rs.reduce((a,b)=>a+b,0)/rs.length,sd=Math.sqrt(rs.reduce((a,b)=>a+(b-mean)**2,0)/(rs.length-1));
   const tot=byMonth[keys[keys.length-1]].v/byMonth[keys[0]].v,yrs=(keys.length-1)/12;
-  return{h,rows,first:keys[1],last:keys[keys.length-1],months:rs.length,cagr:Math.pow(tot,1/yrs)-1,vol:sd*Math.sqrt(12),col:hasHead?head[col]:"Spalte "+(col+1)};}
+  return{h,rows,first:keys[1],last:keys[keys.length-1],months:rs.length,cagr:Math.pow(tot,1/yrs)-1,vol:sd*Math.sqrt(12),col:hasHead?head[col]:"Spalte "+(col+1),loc};}
 const cats=()=>[...new Set(A.map(a=>a.c))].sort();
 const CUSTOM_KEY="bt-custom-assets",CUSTOM_API="gate.php?api=assets";
 const ASSET_COLORS=["#f97316","#84cc16","#14b8a6","#a855f7","#ec4899","#eab308","#0ea5e9","#ef4444"];
