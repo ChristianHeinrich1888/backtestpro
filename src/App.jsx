@@ -65,7 +65,40 @@ const BASE_A=[
 ];
 // Eigene Assets werden zur Laufzeit ergänzt (siehe setCustomAssets)
 let A=BASE_A;
-const setCustomAssets=list=>{A=[...BASE_A,...list];};
+const setCustomAssets=list=>{A=[...BASE_A,...list.map(a=>a.h?{...a,hFirst:Object.keys(a.h).sort()[0]}:a)];};
+// CSV mit Kursen einlesen (Yahoo, Investing.com, onvista, eigene Listen): Datum + Kurs je Zeile.
+// Ergebnis: Monatsrenditen {"YYYY-MM": r} aus dem jeweils letzten Kurs des Monats.
+function parseNum(x){x=String(x).trim().replace(/["'\s€$%]/g,"");if(!x)return NaN;
+  const lc=x.lastIndexOf(","),ld=x.lastIndexOf(".");
+  if(lc>-1&&ld>-1)x=lc>ld?x.replace(/\./g,"").replace(",","."):x.replace(/,/g,"");
+  else if(lc>-1)x=/^-?\d{1,3}(,\d{3})+$/.test(x)?x.replace(/,/g,""):x.replace(",",".");
+  else if(/^-?\d{1,3}(\.\d{3}){2,}$/.test(x))x=x.replace(/\./g,"");
+  return parseFloat(x);}
+function parseDate(x){x=String(x).trim().replace(/"/g,"");let m;
+  if((m=x.match(/^(\d{4})-(\d{1,2})(?:-(\d{1,2}))?/)))return[+m[1],+m[2],+(m[3]||28)];
+  if((m=x.match(/^(\d{1,2})\.(\d{1,2})\.(\d{2,4})/)))return[+m[3]<100?2000+ +m[3]:+m[3],+m[2],+m[1]];
+  if((m=x.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/))){let a=+m[1],b=+m[2];return a>12?[+m[3],b,a]:[+m[3],a,b];}
+  if((m=x.match(/^(\d{1,2})\/(\d{4})$/)))return[+m[2],+m[1],28];
+  return null;}
+function parsePriceCsv(text){
+  const lines=text.replace(/^\uFEFF/,"").split(/\r?\n/).filter(l=>l.trim());
+  if(lines.length<3)throw new Error("Die Datei enthält zu wenige Zeilen.");
+  const sep=[";","\t",","].map(c=>[c,lines.slice(0,5).reduce((n,l)=>n+l.split(c).length-1,0)]).sort((a,b)=>b[1]-a[1])[0][0];
+  const head=lines[0].split(sep).map(h=>h.trim().replace(/"/g,"").toLowerCase());
+  const hasHead=!parseDate(lines[0].split(sep)[0]);
+  let col=1;
+  if(hasHead){const pref=["adj close","adj. close","schlusskurs","schluss","close","zuletzt","kurs","price","preis","nav","value","wert"];
+    for(const p of pref){const i=head.findIndex(h=>h===p||h.startsWith(p));if(i>0){col=i;break;}}}
+  const byMonth={};let rows=0;
+  for(const l of lines.slice(hasHead?1:0)){const c=l.split(sep);const d=parseDate(c[0]);const v=parseNum(c[col]);
+    if(!d||!(v>0))continue;rows++;const k=d[0]+"-"+String(d[1]).padStart(2,"0");
+    const ord=d[0]*400+d[1]*32+d[2];if(!byMonth[k]||ord>=byMonth[k].o)byMonth[k]={o:ord,v};}
+  const keys=Object.keys(byMonth).sort();
+  if(keys.length<13)throw new Error("Zu wenige Monate erkannt ("+keys.length+"). Erwartet wird je Zeile: Datum und Kurs.");
+  const h={};for(let i=1;i<keys.length;i++){const r=byMonth[keys[i]].v/byMonth[keys[i-1]].v-1;h[keys[i]]=Math.round(r*1e6)/1e6;}
+  const rs=Object.values(h),mean=rs.reduce((a,b)=>a+b,0)/rs.length,sd=Math.sqrt(rs.reduce((a,b)=>a+(b-mean)**2,0)/rs.length);
+  const tot=byMonth[keys[keys.length-1]].v/byMonth[keys[0]].v,yrs=(keys.length-1)/12;
+  return{h,rows,first:keys[1],last:keys[keys.length-1],months:rs.length,cagr:Math.pow(tot,1/yrs)-1,vol:sd*Math.sqrt(12),col:hasHead?head[col]:"Spalte "+(col+1)};}
 const cats=()=>[...new Set(A.map(a=>a.c))].sort();
 const CUSTOM_KEY="bt-custom-assets",CUSTOM_API="gate.php?api=assets";
 const ASSET_COLORS=["#f97316","#84cc16","#14b8a6","#a855f7","#ec4899","#eab308","#0ea5e9","#ef4444"];
@@ -83,6 +116,7 @@ function genR(ast,months,sY){
   const isL=ast.t.includes("DTLE")||ast.t.includes("20+"),isM=ast.t.includes("DTLH"),isS=ast.t.includes("IBCE")||ast.t.includes("U13H");
   return Array.from({length:months},(_,i)=>{
     let r=mu+sig*bm(rng);const Y=sY+Math.floor(i/12),mo=i%12;
+    if(ast.h){const k=Y+"-"+String(mo+1).padStart(2,"0");if(k in ast.h)return ast.h[k];if(k<ast.hFirst)return 0;}
     if(ast.since&&Y<ast.since)return 0;
     if(isCr&&Y<2011)return 0;
     if(isMM)return Y<2003?.0035:Y<2009?.003:Y<2022?.0001:Y>=2023?.003:.001;
@@ -244,7 +278,7 @@ export default function App(){
   // Eigene Assets: auf dem Server gespeichert (gleich auf allen Geräten), lokal als Zwischenspeicher
   const [custom,setCustom]=useState(()=>{try{const l=JSON.parse(localStorage.getItem(CUSTOM_KEY)||"[]");setCustomAssets(l);return l;}catch(e){return[];}});
   const [showAdd,setShowAdd]=useState(false);
-  const emptyForm={t:"",n:"",c:"",r:"",v:"",since:"",cl:ASSET_COLORS[0],edit:null};
+  const emptyForm={t:"",n:"",c:"",r:"",v:"",since:"",cl:ASSET_COLORS[0],edit:null,h:null,hInfo:""};
   const [form,setForm]=useState(emptyForm);
   const [formErr,setFormErr]=useState("");
   const [syncMsg,setSyncMsg]=useState("");
@@ -259,12 +293,17 @@ export default function App(){
     if(isNaN(v)||v<0||v>300)return setFormErr("Volatilität bitte in % zwischen 0 und 300.");
     if(since!==null&&(isNaN(since)||since<1900||since>2100))return setFormErr("Verfügbar ab: Jahr zwischen 1900 und 2100.");
     if(form.edit!==t&&A.some(a=>a.t===t))return setFormErr("Diesen Ticker gibt es schon.");
-    const asset={t,n:n.slice(0,80),c:c.slice(0,30),r:r/100,v:v/100,cl:form.cl,custom:true,...(since?{since}:{})};
+    const asset={t,n:n.slice(0,80),c:c.slice(0,30),r:r/100,v:v/100,cl:form.cl,custom:true,...(since?{since}:{}),...(form.h?{h:form.h}:{})};
     const list=form.edit?custom.map(a=>a.t===form.edit?asset:a):[...custom,asset];
     if(form.edit&&form.edit!==t)setPfs(ps=>ps.map(p=>({...p,allocs:p.allocs.map(a=>a.ticker===form.edit?{...a,ticker:t}:a)})));
     storeCustom(list);setForm({...emptyForm,cl:ASSET_COLORS[list.length%ASSET_COLORS.length]});setFormErr("");setShowAdd(false);
   };
-  const editAsset=a=>{setForm({t:a.t,n:a.n,c:a.c,r:+(a.r*100).toFixed(2),v:+(a.v*100).toFixed(2),since:a.since||"",cl:a.cl,edit:a.t});setFormErr("");setShowAdd(true);};
+  const editAsset=a=>{const ks=a.h?Object.keys(a.h).sort():[];setForm({t:a.t,n:a.n,c:a.c,r:+(a.r*100).toFixed(2),v:+(a.v*100).toFixed(2),since:a.since||"",cl:a.cl,edit:a.t,h:a.h||null,hInfo:ks.length?`Echte Kurse: ${ks.length} Monate (${ks[0]} bis ${ks[ks.length-1]})`:""});setFormErr("");setShowAdd(true);};
+  const onCsv=async e=>{const f=e.target.files?.[0];e.target.value="";if(!f)return;
+    try{const p=parsePriceCsv(await f.text());
+      setForm(fm=>({...fm,h:p.h,r:+(p.cagr*100).toFixed(2),v:+(p.vol*100).toFixed(2),since:fm.since||+p.first.slice(0,4),
+        hInfo:`Echte Kurse: ${p.months} Monate (${p.first} bis ${p.last}), Spalte „${p.col}“, ${(p.cagr*100).toFixed(1)} % p.a., Vol. ${(p.vol*100).toFixed(1)} %`}));setFormErr("");}
+    catch(x){setFormErr("CSV nicht lesbar: "+x.message);}};
   const removeAsset=t=>{storeCustom(custom.filter(a=>a.t!==t));setPfs(ps=>ps.map(p=>({...p,allocs:p.allocs.filter(a=>a.ticker!==t)})));};
 
   // Load saved list on mount
@@ -356,15 +395,20 @@ export default function App(){
   <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:6}}>
   {[["r","Rendite % p.a.","8"],["v","Volatilität %","15"],["since","Verfügbar ab","2010"]].map(([k,l,ph])=><label key={k} style={{display:"grid",gap:2,fontSize:10,color:"#7a84a8",minWidth:0}}>{l}<input inputMode="decimal" value={form[k]} placeholder={ph} onChange={e=>setForm(f=>({...f,[k]:e.target.value}))} style={{width:"100%",minWidth:0,background:"#080c1a",border:"1px solid #1a2240",borderRadius:6,padding:"5px 8px",color:"#e0e4f0",fontSize:12,outline:"none",fontFamily:"monospace"}}/></label>)}
   </div>
+  <div style={{display:"grid",gap:4}}>
+  <label style={{...S.btn,display:"block",textAlign:"center",background:"#141c38",color:"#9aa1bd",border:"1px solid #1a2240",fontWeight:600}}>Kurse hochladen (CSV)<input type="file" accept=".csv,.txt,text/csv" onChange={onCsv} style={{display:"none"}}/></label>
+  {form.hInfo?<div style={{fontSize:10,color:"#22c55e",lineHeight:1.4}}>{form.hInfo} <button onClick={()=>setForm(f=>({...f,h:null,hInfo:""}))} style={{background:"transparent",border:"none",color:"#4a5270",cursor:"pointer",fontSize:10,textDecoration:"underline"}}>entfernen</button></div>
+  :<div style={{fontSize:9,color:"#4a5270",lineHeight:1.4}}>Optional: je Zeile Datum und Kurs, täglich oder monatlich (z. B. Export von Yahoo Finance, Investing.com, onvista). Rendite, Volatilität und „Verfügbar ab“ werden daraus berechnet.</div>}
+  </div>
   <div style={{display:"flex",gap:5,alignItems:"center"}}>{ASSET_COLORS.map(c=><button key={c} aria-label={"Farbe "+c} onClick={()=>setForm(f=>({...f,cl:c}))} style={{width:16,height:16,borderRadius:"50%",background:c,border:form.cl===c?"2px solid #e0e4f0":"2px solid transparent",cursor:"pointer"}}/>)}</div>
   {formErr&&<div style={{fontSize:11,color:"#ef4444"}}>{formErr}</div>}
-  <div style={{fontSize:9,color:"#4a5270",lineHeight:1.4}}>Die Kurse werden wie bei den übrigen Assets aus Rendite und Volatilität simuliert. Vor dem Jahr unter „Verfügbar ab“ liefert das Asset 0 %.</div>
+  <div style={{fontSize:9,color:"#4a5270",lineHeight:1.4}}>{form.h?"Im Backtest gelten die echten Monatsrenditen. Vor dem ersten Kurs liefert das Asset 0 %, nach dem letzten wird mit Rendite und Volatilität weitersimuliert.":"Ohne Kurse wird der Verlauf wie bei den übrigen Assets aus Rendite und Volatilität simuliert. Vor dem Jahr unter „Verfügbar ab“ liefert das Asset 0 %."}</div>
   <button onClick={saveAsset} style={{...S.btn,background:"#3b82f6",color:"#fff"}}>{form.edit?"Änderungen speichern":"Asset hinzufügen"}</button>
   {custom.length>0&&<div style={{borderTop:"1px solid #141c38",paddingTop:6,display:"grid",gap:3}}>
   <div style={{...S.lbl}}>Eigene Assets ({custom.length})</div>
   {custom.map(a=><div key={a.t} style={{display:"flex",alignItems:"center",gap:6,fontSize:11}}>
   <span style={{width:6,height:6,borderRadius:"50%",background:a.cl,flexShrink:0}}/>
-  <span style={{flex:1,color:"#9aa1bd",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{a.n} <span style={{color:"#4a5270"}}>{(a.r*100).toFixed(1)}% / {(a.v*100).toFixed(1)}%</span></span>
+  <span style={{flex:1,color:"#9aa1bd",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{a.n} <span style={{color:"#4a5270"}}>{(a.r*100).toFixed(1)}% / {(a.v*100).toFixed(1)}%{a.h?" · echte Kurse":""}</span></span>
   <button onClick={()=>editAsset(a)} aria-label="Bearbeiten" title="Bearbeiten" style={{background:"transparent",border:"none",color:"#3b82f6",cursor:"pointer",fontSize:12}}>✎</button>
   <button onClick={()=>removeAsset(a.t)} aria-label="Löschen" style={{background:"transparent",border:"none",color:"#4a5270",cursor:"pointer",fontSize:13}}>×</button>
   </div>)}</div>}

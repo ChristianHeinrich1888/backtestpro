@@ -97,7 +97,7 @@ if (($_GET['api'] ?? '') === 'assets') {
     if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
         if (($_SERVER['HTTP_X_BACKTEST'] ?? '') !== '1') fail(403, 'Anfrage nicht von der App.');
         $raw = file_get_contents('php://input') ?: '';
-        if (strlen($raw) > 200000) fail(413, 'Zu groß.');
+        if (strlen($raw) > 3000000) fail(413, 'Zu groß.');
         $in = json_decode($raw, true);
         if (!is_array($in) || !array_is_list($in) || count($in) > 300) fail(400, 'Ungültige Daten.');
         $clean = [];
@@ -111,6 +111,15 @@ if (($_GET['api'] ?? '') === 'assets') {
             $x = ['t' => $t, 'n' => mb_substr(trim((string)($a['n'] ?? $t)), 0, 80), 'c' => mb_substr(trim((string)($a['c'] ?? 'Eigene')), 0, 30),
                   'r' => (float)$r, 'v' => (float)$v, 'cl' => $cl, 'custom' => true];
             if (isset($a['since']) && is_numeric($a['since']) && $a['since'] >= 1900 && $a['since'] <= 2100) $x['since'] = (int)$a['since'];
+            if (isset($a['h'])) {
+                if (!is_array($a['h']) || count($a['h']) > 1500) fail(400, 'Ungültige Kursdaten.');
+                $h = [];
+                foreach ($a['h'] as $k => $r2) {
+                    if (!preg_match('/^\d{4}-(0[1-9]|1[0-2])$/', (string)$k) || !is_numeric($r2) || $r2 < -0.99 || $r2 > 20) fail(400, 'Ungültige Kursdaten.');
+                    $h[(string)$k] = (float)$r2;
+                }
+                if ($h) $x['h'] = $h;
+            }
             $clean[] = $x;
         }
         if (file_put_contents($file, json_encode($clean, JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION), LOCK_EX) === false) fail(500, 'Konnte nicht speichern.');
