@@ -2,7 +2,7 @@ import { useState, useMemo, useCallback, useEffect } from "react";
 import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer } from "recharts";
 import _ from "lodash";
 
-const A=[
+const BASE_A=[
 {t:"VWCE.DE",n:"Vanguard FTSE All-World",c:"Global",r:0.083,v:0.154,cl:"#3b82f6"},
 {t:"WELT0A.DE",n:"L&G Gerd Kommer Multifactor (Acc)",c:"Global",r:0.09,v:0.147,cl:"#06b6d4"},
 {t:"WELT0B.DE",n:"L&G Gerd Kommer Multifactor (Dist)",c:"Global",r:0.09,v:0.147,cl:"#0891b2"},
@@ -63,7 +63,12 @@ const A=[
 {t:"XHYE.DE",n:"Xtrackers USD HY Corp EUR Hdg",c:"High Yield",r:.045,v:.095,cl:"#e11d48"},
 {t:"WSML.L",n:"iShares World SC SRI",c:"ESG SC",r:.082,v:.19,cl:"#d946ef"},
 ];
-const CATS=[...new Set(A.map(a=>a.c))].sort();
+// Eigene Assets werden zur Laufzeit ergänzt (siehe setCustomAssets)
+let A=BASE_A;
+const setCustomAssets=list=>{A=[...BASE_A,...list];};
+const cats=()=>[...new Set(A.map(a=>a.c))].sort();
+const CUSTOM_KEY="bt-custom-assets",CUSTOM_API="gate.php?api=assets";
+const ASSET_COLORS=["#f97316","#84cc16","#14b8a6","#a855f7","#ec4899","#eab308","#0ea5e9","#ef4444"];
 const getA=t=>A.find(a=>a.t===t);
 const REBAL={none:{l:"Kein",m:0},monthly:{l:"Mon.",m:1},quarterly:{l:"Quartal",m:3},semi:{l:"½ Jahr",m:6},annual:{l:"Jährl.",m:12}};
 const RULES={none:{l:"Keine"},oddEven:{l:"Gerade/Ungerade"},cycle4:{l:"4-Jahres-Zyklus"},halfYear:{l:"Halbjahr"},quarter:{l:"Quartale"},months:{l:"Monate Cash"}};
@@ -78,6 +83,7 @@ function genR(ast,months,sY){
   const isL=ast.t.includes("DTLE")||ast.t.includes("20+"),isM=ast.t.includes("DTLH"),isS=ast.t.includes("IBCE")||ast.t.includes("U13H");
   return Array.from({length:months},(_,i)=>{
     let r=mu+sig*bm(rng);const Y=sY+Math.floor(i/12),mo=i%12;
+    if(ast.since&&Y<ast.since)return 0;
     if(isCr&&Y<2011)return 0;
     if(isMM)return Y<2003?.0035:Y<2009?.003:Y<2022?.0001:Y>=2023?.003:.001;
     if(isLB){if(isSh)r=-r;if(Y===2008&&mo>=6)r+=isSh?-.04:.04;if(Y===2020&&mo>=1&&mo<=3)r+=isSh?-.05:.05;if(Y===2022)r+=isSh?.04:-.04;return r;}
@@ -235,6 +241,32 @@ export default function App(){
   const [savedList,setSavedList]=useState([]);
   const pf=pfs.find(p=>p.id===act);
 
+  // Eigene Assets: auf dem Server gespeichert (gleich auf allen Geräten), lokal als Zwischenspeicher
+  const [custom,setCustom]=useState(()=>{try{const l=JSON.parse(localStorage.getItem(CUSTOM_KEY)||"[]");setCustomAssets(l);return l;}catch(e){return[];}});
+  const [showAdd,setShowAdd]=useState(false);
+  const emptyForm={t:"",n:"",c:"",r:"",v:"",since:"",cl:ASSET_COLORS[0],edit:null};
+  const [form,setForm]=useState(emptyForm);
+  const [formErr,setFormErr]=useState("");
+  const [syncMsg,setSyncMsg]=useState("");
+  const applyCustom=list=>{setCustomAssets(list);setCustom(list);try{localStorage.setItem(CUSTOM_KEY,JSON.stringify(list));}catch(e){}};
+  useEffect(()=>{(async()=>{try{const r=await fetch(CUSTOM_API,{cache:"no-store"});if(!r.ok)return;const l=await r.json();if(Array.isArray(l))applyCustom(l);}catch(e){}})();},[]);
+  const storeCustom=async list=>{applyCustom(list);try{const r=await fetch(CUSTOM_API,{method:"POST",headers:{"Content-Type":"application/json","X-Backtest":"1"},body:JSON.stringify(list)});setSyncMsg(r.ok?"":"Nur in diesem Browser gespeichert (Server nicht erreichbar).");}catch(e){setSyncMsg("Nur in diesem Browser gespeichert (Server nicht erreichbar).");}};
+  const saveAsset=()=>{
+    const t=form.t.trim().toUpperCase(),n=form.n.trim(),c=form.c.trim()||"Eigene",r=parseFloat(String(form.r).replace(",",".")),v=parseFloat(String(form.v).replace(",",".")),since=form.since?parseInt(form.since,10):null;
+    if(!t||!/^[A-Z0-9.\-_^:]{1,20}$/.test(t))return setFormErr("Ticker fehlt oder enthält ungültige Zeichen.");
+    if(!n)return setFormErr("Bitte einen Namen eingeben.");
+    if(isNaN(r)||r<-50||r>200)return setFormErr("Rendite p.a. bitte in % zwischen -50 und 200.");
+    if(isNaN(v)||v<0||v>300)return setFormErr("Volatilität bitte in % zwischen 0 und 300.");
+    if(since!==null&&(isNaN(since)||since<1900||since>2100))return setFormErr("Verfügbar ab: Jahr zwischen 1900 und 2100.");
+    if(form.edit!==t&&A.some(a=>a.t===t))return setFormErr("Diesen Ticker gibt es schon.");
+    const asset={t,n:n.slice(0,80),c:c.slice(0,30),r:r/100,v:v/100,cl:form.cl,custom:true,...(since?{since}:{})};
+    const list=form.edit?custom.map(a=>a.t===form.edit?asset:a):[...custom,asset];
+    if(form.edit&&form.edit!==t)setPfs(ps=>ps.map(p=>({...p,allocs:p.allocs.map(a=>a.ticker===form.edit?{...a,ticker:t}:a)})));
+    storeCustom(list);setForm({...emptyForm,cl:ASSET_COLORS[list.length%ASSET_COLORS.length]});setFormErr("");setShowAdd(false);
+  };
+  const editAsset=a=>{setForm({t:a.t,n:a.n,c:a.c,r:+(a.r*100).toFixed(2),v:+(a.v*100).toFixed(2),since:a.since||"",cl:a.cl,edit:a.t});setFormErr("");setShowAdd(true);};
+  const removeAsset=t=>{storeCustom(custom.filter(a=>a.t!==t));setPfs(ps=>ps.map(p=>({...p,allocs:p.allocs.filter(a=>a.ticker!==t)})));};
+
   // Load saved list on mount
   useState(()=>{(async()=>{try{const r=await window.storage?.list("bt:");if(r?.keys)setSavedList(r.keys.map(k=>({key:k,name:k.replace("bt:","")})));}catch(e){}})();});
 
@@ -255,7 +287,7 @@ export default function App(){
   const applyOpt=()=>{if(!optRes)return;up(p=>({...p,allocs:p.allocs.map((a,i)=>({...a,weight:optRes.weights[i]||0,leverage:optRes.leverages?.[i]||1}))}));setOptRes(null);};
 
   const cache=useMemo(()=>{const c={};const m=(pr.eY-pr.sY+1)*12;
-    pfs.forEach(p=>p.allocs.forEach(a=>{if(!c[a.ticker]){const x=getA(a.ticker);if(x)c[a.ticker]=genR(x,m,pr.sY);}}));return c;},[pfs,pr.sY,pr.eY]);
+    pfs.forEach(p=>p.allocs.forEach(a=>{if(!c[a.ticker]){const x=getA(a.ticker);if(x)c[a.ticker]=genR(x,m,pr.sY);}}));return c;},[pfs,pr.sY,pr.eY,custom]);
 
   const results=useMemo(()=>pfs.map(p=>{
     const r=sim(p.allocs,pr.sY,pr.eY,pr.init,pr.mo,cache,pr.reb,p.rule);
@@ -281,7 +313,7 @@ export default function App(){
 
   return(
   <div style={{minHeight:"100vh",background:"#080c1a",color:"#e0e4f0",fontFamily:"system-ui,sans-serif"}}>
-  <style>{`*{box-sizing:border-box;margin:0;padding:0}::-webkit-scrollbar{width:4px;height:4px}::-webkit-scrollbar-thumb{background:#1e2844;border-radius:3px}input[type=range]{-webkit-appearance:none;height:5px;background:#141c38;border-radius:3px}input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:14px;height:14px;border-radius:50%;background:#3b82f6;border:2px solid #080c1a;cursor:pointer}@keyframes fi{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}@keyframes spin{to{transform:rotate(360deg)}}`}</style>
+  <style>{`*{box-sizing:border-box;margin:0;padding:0}::-webkit-scrollbar{width:4px;height:4px}::-webkit-scrollbar-thumb{background:#1e2844;border-radius:3px}input[type=range]{-webkit-appearance:none;height:5px;background:#141c38;border-radius:3px}input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:14px;height:14px;border-radius:50%;background:#3b82f6;border:2px solid #080c1a;cursor:pointer}@keyframes fi{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}@keyframes spin{to{transform:rotate(360deg)}}input[type=number]{-moz-appearance:textfield;appearance:textfield}input[type=number]::-webkit-inner-spin-button,input[type=number]::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}`}</style>
 
   <header style={{padding:"12px 20px",borderBottom:"1px solid #111830",display:"flex",alignItems:"center",justifyContent:"space-between",background:"rgba(8,12,26,.9)",position:"sticky",top:0,zIndex:50}}>
   <div style={{display:"flex",alignItems:"center",gap:8}}>
@@ -315,8 +347,31 @@ export default function App(){
   {/* SIDEBAR */}
   <div style={{width:310,flexShrink:0,borderRight:"1px solid #111830",background:"#0a0f22",overflowY:"auto",padding:14}}>
   <input value={sq} onChange={e=>setSq(e.target.value)} placeholder="Asset suchen..." style={{width:"100%",background:"#080c1a",border:"1px solid #1a2240",borderRadius:8,padding:"7px 10px",color:"#e0e4f0",fontSize:12,outline:"none",marginBottom:8}}/>
+  <button onClick={()=>{if(showAdd){setShowAdd(false);}else{setForm({...emptyForm,cl:ASSET_COLORS[custom.length%ASSET_COLORS.length]});setFormErr("");setShowAdd(true);}}} style={{...S.btn,width:"100%",marginBottom:8,background:showAdd?"#141c38":"#3b82f615",color:"#3b82f6",border:"1px dashed #3b82f655"}}>{showAdd?"Schließen":"+ Eigenes Asset"}</button>
+  {showAdd&&<div style={{...S.card,marginBottom:10,display:"grid",gap:6,minWidth:0}}>
+  <div style={{...S.lbl}}>{form.edit?"Asset bearbeiten":"Neues Asset"}</div>
+  {[["t","Ticker","z. B. EXSA.DE"],["n","Name","z. B. iShares STOXX Europe 600"]].map(([k,l,ph])=><label key={k} style={{display:"grid",gap:2,fontSize:10,color:"#7a84a8",minWidth:0}}>{l}<input value={form[k]} placeholder={ph} onChange={e=>setForm(f=>({...f,[k]:e.target.value}))} style={{width:"100%",minWidth:0,background:"#080c1a",border:"1px solid #1a2240",borderRadius:6,padding:"5px 8px",color:"#e0e4f0",fontSize:12,outline:"none"}}/></label>)}
+  <label style={{display:"grid",gap:2,fontSize:10,color:"#7a84a8",minWidth:0}}>Kategorie<input list="bt-cats" value={form.c} placeholder="z. B. Europa (bestimmt das Krisenverhalten)" onChange={e=>setForm(f=>({...f,c:e.target.value}))} style={{width:"100%",minWidth:0,background:"#080c1a",border:"1px solid #1a2240",borderRadius:6,padding:"5px 8px",color:"#e0e4f0",fontSize:12,outline:"none"}}/></label>
+  <datalist id="bt-cats">{cats().map(c=><option key={c} value={c}/>)}</datalist>
+  <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:6}}>
+  {[["r","Rendite % p.a.","8"],["v","Volatilität %","15"],["since","Verfügbar ab","2010"]].map(([k,l,ph])=><label key={k} style={{display:"grid",gap:2,fontSize:10,color:"#7a84a8",minWidth:0}}>{l}<input inputMode="decimal" value={form[k]} placeholder={ph} onChange={e=>setForm(f=>({...f,[k]:e.target.value}))} style={{width:"100%",minWidth:0,background:"#080c1a",border:"1px solid #1a2240",borderRadius:6,padding:"5px 8px",color:"#e0e4f0",fontSize:12,outline:"none",fontFamily:"monospace"}}/></label>)}
+  </div>
+  <div style={{display:"flex",gap:5,alignItems:"center"}}>{ASSET_COLORS.map(c=><button key={c} aria-label={"Farbe "+c} onClick={()=>setForm(f=>({...f,cl:c}))} style={{width:16,height:16,borderRadius:"50%",background:c,border:form.cl===c?"2px solid #e0e4f0":"2px solid transparent",cursor:"pointer"}}/>)}</div>
+  {formErr&&<div style={{fontSize:11,color:"#ef4444"}}>{formErr}</div>}
+  <div style={{fontSize:9,color:"#4a5270",lineHeight:1.4}}>Die Kurse werden wie bei den übrigen Assets aus Rendite und Volatilität simuliert. Vor dem Jahr unter „Verfügbar ab“ liefert das Asset 0 %.</div>
+  <button onClick={saveAsset} style={{...S.btn,background:"#3b82f6",color:"#fff"}}>{form.edit?"Änderungen speichern":"Asset hinzufügen"}</button>
+  {custom.length>0&&<div style={{borderTop:"1px solid #141c38",paddingTop:6,display:"grid",gap:3}}>
+  <div style={{...S.lbl}}>Eigene Assets ({custom.length})</div>
+  {custom.map(a=><div key={a.t} style={{display:"flex",alignItems:"center",gap:6,fontSize:11}}>
+  <span style={{width:6,height:6,borderRadius:"50%",background:a.cl,flexShrink:0}}/>
+  <span style={{flex:1,color:"#9aa1bd",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{a.n} <span style={{color:"#4a5270"}}>{(a.r*100).toFixed(1)}% / {(a.v*100).toFixed(1)}%</span></span>
+  <button onClick={()=>editAsset(a)} aria-label="Bearbeiten" title="Bearbeiten" style={{background:"transparent",border:"none",color:"#3b82f6",cursor:"pointer",fontSize:12}}>✎</button>
+  <button onClick={()=>removeAsset(a.t)} aria-label="Löschen" style={{background:"transparent",border:"none",color:"#4a5270",cursor:"pointer",fontSize:13}}>×</button>
+  </div>)}</div>}
+  {syncMsg&&<div style={{fontSize:10,color:"#f59e0b"}}>{syncMsg}</div>}
+  </div>}
   <div style={{display:"flex",gap:3,flexWrap:"wrap",marginBottom:10}}>
-  {["Alle",...CATS].map(c=><button key={c} onClick={()=>setCf(c)} style={{...S.btn,padding:"2px 7px",fontSize:9,background:cf===c?"#3b82f620":"transparent",color:cf===c?"#3b82f6":"#4a5270",border:cf===c?"1px solid #3b82f644":"1px solid transparent"}}>{c}</button>)}</div>
+  {["Alle",...cats()].map(c=><button key={c} onClick={()=>setCf(c)} style={{...S.btn,padding:"2px 7px",fontSize:9,background:cf===c?"#3b82f620":"transparent",color:cf===c?"#3b82f6":"#4a5270",border:cf===c?"1px solid #3b82f644":"1px solid transparent"}}>{c}</button>)}</div>
   <div style={{maxHeight:170,overflowY:"auto",marginBottom:12}}>
   {filtered.slice(0,25).map(a=>{const added=pf?.allocs.find(x=>x.ticker===a.t);return(
   <div key={a.t} onClick={()=>!added&&addA(a.t)} style={{display:"flex",alignItems:"center",gap:7,padding:"4px 8px",borderRadius:6,cursor:added?"default":"pointer",opacity:added?.4:1}}>

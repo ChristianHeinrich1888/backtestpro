@@ -91,6 +91,35 @@ html,body{margin:0;background:var(--paper);color:var(--ink);font-family:'Barlow'
 }
 session_write_close();
 
+// Eigene Assets: als JSON-Datei in diesem Ordner (Punkt-Datei, wird nie direkt ausgeliefert)
+if (($_GET['api'] ?? '') === 'assets') {
+    $file = __DIR__ . '/.custom-assets.json';
+    if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+        if (($_SERVER['HTTP_X_BACKTEST'] ?? '') !== '1') fail(403, 'Anfrage nicht von der App.');
+        $raw = file_get_contents('php://input') ?: '';
+        if (strlen($raw) > 200000) fail(413, 'Zu groß.');
+        $in = json_decode($raw, true);
+        if (!is_array($in) || !array_is_list($in) || count($in) > 300) fail(400, 'Ungültige Daten.');
+        $clean = [];
+        foreach ($in as $a) {
+            if (!is_array($a)) fail(400, 'Ungültige Daten.');
+            $t = (string)($a['t'] ?? '');
+            $cl = (string)($a['cl'] ?? '');
+            if (!preg_match('/^[A-Z0-9.\-_^:]{1,20}$/', $t) || !preg_match('/^#[0-9a-fA-F]{6}$/', $cl)) fail(400, 'Ungültiger Ticker oder Farbe.');
+            $r = $a['r'] ?? null; $v = $a['v'] ?? null;
+            if (!is_numeric($r) || !is_numeric($v) || $r < -0.5 || $r > 2 || $v < 0 || $v > 3) fail(400, 'Ungültige Rendite oder Volatilität.');
+            $x = ['t' => $t, 'n' => mb_substr(trim((string)($a['n'] ?? $t)), 0, 80), 'c' => mb_substr(trim((string)($a['c'] ?? 'Eigene')), 0, 30),
+                  'r' => (float)$r, 'v' => (float)$v, 'cl' => $cl, 'custom' => true];
+            if (isset($a['since']) && is_numeric($a['since']) && $a['since'] >= 1900 && $a['since'] <= 2100) $x['since'] = (int)$a['since'];
+            $clean[] = $x;
+        }
+        if (file_put_contents($file, json_encode($clean, JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION), LOCK_EX) === false) fail(500, 'Konnte nicht speichern.');
+        out(['ok' => true, 'count' => count($clean)]);
+    }
+    $d = is_file($file) ? json_decode((string)file_get_contents($file), true) : [];
+    out(is_array($d) ? $d : []);
+}
+
 // Angemeldet: angefragte Datei aus diesem Ordner ausliefern
 $f = (string)($_GET['f'] ?? '');
 if ($f === '' || str_ends_with($f, '/')) $f .= 'index.html';
