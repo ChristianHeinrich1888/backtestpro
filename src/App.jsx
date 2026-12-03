@@ -161,13 +161,17 @@ function getAlloc(rule,m,sY,def,res){
 
 function sim(allocs,sY,eY,init,mo,cache,reb="none",rule=null){
   const months=(eY-sY+1)*12,rebM=REBAL[reb]?.m||0;
-  const def=allocs.map(a=>({t:a.ticker,w:a.weight/100,l:a.leverage||1}));
-  const res=arr=>arr?.length?arr.map(a=>({t:a.ticker,w:a.weight/100,l:a.leverage||1})):null;
+  // Gewichte über 100 % werden anteilig gekürzt; fehlt etwas zu 100 %, bleibt der Rest als Cash liegen
+  // (früher ging dieser Rest bei jedem Rebalancing verloren)
+  const norm=arr=>{const s=arr.reduce((x,a)=>x+a.weight,0);const f=s>100?100/s:1;return arr.map(a=>({t:a.ticker,w:a.weight*f/100,l:a.leverage||1}));};
+  const cashW=al=>al?Math.max(0,1-al.reduce((x,a)=>x+a.w,0)):1;
+  const def=norm(allocs);
+  const res=arr=>arr?.length?norm(arr):null;
   const borrow=.04/12;const hist=[];let peak=init;
   // Per-asset buckets — initialize from default allocation
   let curAlloc=def;
   let buckets=def.map(a=>a.w*init);
-  let cashBucket=0;
+  let cashBucket=init*cashW(def);
   for(let m=0;m<months;m++){
     const al=getAlloc(rule,m,sY,def,res);
     // If allocation changed (cycle rule) or rebalancing month → reset buckets to target weights
@@ -176,15 +180,15 @@ function sim(allocs,sY,eY,init,mo,cache,reb="none",rule=null){
     if(al!==curAlloc||doRebal){
       curAlloc=al;
       if(!al){cashBucket=total+mo;buckets=def.map(()=>0);}
-      else{cashBucket=0;buckets=al.map(a=>a.w*(total+mo));}
+      else{cashBucket=(total+mo)*cashW(al);buckets=al.map(a=>a.w*(total+mo));}
     }else{
       // distribute monthly contribution by current target weights
       if(!curAlloc){cashBucket+=mo;}
-      else{const tw=curAlloc.reduce((s,a)=>s+a.w,0)||1;curAlloc.forEach((a,idx)=>buckets[idx]+=mo*a.w/tw);}
+      else{curAlloc.forEach((a,idx)=>buckets[idx]+=mo*a.w);cashBucket+=mo*cashW(curAlloc);}
     }
     // Apply monthly returns per bucket
-    if(!curAlloc){cashBucket*=(1+.002/12);}
-    else{curAlloc.forEach((a,idx)=>{const r=(cache[a.t]||[])[m]||0;buckets[idx]*=(1+a.l*r-(a.l-1)*borrow);if(buckets[idx]<0)buckets[idx]=0;});}
+    cashBucket*=(1+.002/12);
+    if(curAlloc){curAlloc.forEach((a,idx)=>{const r=(cache[a.t]||[])[m]||0;buckets[idx]*=(1+a.l*r-(a.l-1)*borrow);if(buckets[idx]<0)buckets[idx]=0;});}
     let val=buckets.reduce((s,v)=>s+v,0)+cashBucket;
     if(val<0)val=0;peak=Math.max(peak,val);
     hist.push({date:new Date(sY,m,1),value:val,drawdown:peak>0?(val-peak)/peak:0});
@@ -441,7 +445,10 @@ export default function App(){
   <button onClick={e=>{e.stopPropagation();if(window.confirm(`„${a.n}“ löschen? Es wird auch aus allen Portfolios entfernt.`))removeAsset(a.t);}} title="Löschen" aria-label="Löschen" style={{background:"transparent",border:"none",color:"#4a5270",cursor:"pointer",fontSize:13,padding:"0 2px"}}>×</button></>}
   </div>);})}</div>
 
-  <div style={{...S.lbl,marginBottom:5}}>ALLOKATION ({pf?.allocs.reduce((s,a)=>s+a.weight,0)||0}%)</div>
+  {(()=>{const sw=pf?.allocs.reduce((s,a)=>s+a.weight,0)||0;return(<>
+  <div style={{...S.lbl,marginBottom:5,color:sw===100?S.lbl.color:"#f59e0b"}}>ALLOKATION ({sw}%)</div>
+  {sw!==100&&pf?.allocs.length>0&&<div style={{fontSize:10,color:"#f59e0b",marginBottom:6}}>{sw<100?`${100-sw} % bleiben als Cash liegen.`:`Über 100 %: Gewichte werden anteilig auf 100 % gekürzt.`}</div>}
+  </>);})()}
   <div style={{height:7,borderRadius:4,overflow:"hidden",display:"flex",marginBottom:8,background:"#141c38"}}>
   {pf?.allocs.map(a=>{const x=getA(a.ticker);return x?<div key={a.ticker} style={{width:a.weight+"%",background:x.cl,transition:"width .3s"}}/>:null;})}</div>
 
