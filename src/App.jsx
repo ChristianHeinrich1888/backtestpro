@@ -114,6 +114,8 @@ function parsePriceCsv(text){
   const rs=Object.values(h),mean=rs.reduce((a,b)=>a+b,0)/rs.length,sd=Math.sqrt(rs.reduce((a,b)=>a+(b-mean)**2,0)/(rs.length-1));
   const tot=byMonth[keys[keys.length-1]].v/byMonth[keys[0]].v,yrs=(keys.length-1)/12;
   return{h,rows,first:keys[1],last:keys[keys.length-1],months:rs.length,cagr:Math.pow(tot,1/yrs)-1,vol:sd*Math.sqrt(12),col:hasHead?head[col]:"Spalte "+(col+1),loc};}
+// Ab wann ein Asset im Backtest Renditen liefert (null = über den ganzen Zeitraum simuliert)
+const startOf=a=>a?.h?(a.hFirst||Object.keys(a.h).sort()[0]):a?.since?String(a.since):a?.c==="Crypto"?"2011":null;
 const cats=()=>[...new Set(A.map(a=>a.c))].sort();
 const CUSTOM_KEY="bt-custom-assets",CUSTOM_API="gate.php?api=assets";
 const ASSET_COLORS=["#f97316","#84cc16","#14b8a6","#a855f7","#ec4899","#eab308","#0ea5e9","#ef4444"];
@@ -440,7 +442,7 @@ export default function App(){
   <div key={a.t} onClick={()=>!added&&addA(a.t)} style={{display:"flex",alignItems:"center",gap:7,padding:"4px 8px",borderRadius:6,cursor:added?"default":"pointer",opacity:added?.4:1}}>
   <span style={{width:5,height:5,borderRadius:"50%",background:a.cl,flexShrink:0}}/>
   <span style={{flex:1,fontSize:11,color:"#9aa1bd",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{a.n}</span>
-  <span style={{fontSize:8,color:"#3a4468"}}>{a.c}</span>
+  <span style={{fontSize:8,color:"#3a4468"}}>{a.c}{startOf(a)?` · ab ${startOf(a)}`:""}</span>
   {a.custom&&<><button onClick={e=>{e.stopPropagation();editAsset(a);}} title="Bearbeiten" aria-label="Bearbeiten" style={{background:"transparent",border:"none",color:"#3b82f6",cursor:"pointer",fontSize:11,padding:"0 2px"}}>✎</button>
   <button onClick={e=>{e.stopPropagation();if(window.confirm(`„${a.n}“ löschen? Es wird auch aus allen Portfolios entfernt.`))removeAsset(a.t);}} title="Löschen" aria-label="Löschen" style={{background:"transparent",border:"none",color:"#4a5270",cursor:"pointer",fontSize:13,padding:"0 2px"}}>×</button></>}
   </div>);})}</div>
@@ -455,7 +457,7 @@ export default function App(){
   {pf?.allocs.map(a=>{const x=getA(a.ticker);if(!x)return null;const lv=a.leverage||1;return(
   <div key={a.ticker} style={{display:"flex",alignItems:"center",gap:5,marginBottom:5}}>
   <span style={{width:5,height:5,borderRadius:"50%",background:x.cl,flexShrink:0}}/>
-  <span style={{flex:1,fontSize:10,color:"#9aa1bd",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{x.n}{lv>1&&<span style={{marginLeft:3,fontSize:9,fontWeight:800,color:lv===3?"#ef4444":"#f59e0b"}}>{lv}×</span>}</span>
+  <span style={{flex:1,fontSize:10,color:"#9aa1bd",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{x.n}{lv>1&&<span style={{marginLeft:3,fontSize:9,fontWeight:800,color:lv===3?"#ef4444":"#f59e0b"}}>{lv}×</span>}</span>{startOf(x)&&+startOf(x).slice(0,4)>pr.sY&&<span title="Vorher liefert das Asset 0 %" style={{fontSize:9,fontWeight:700,color:"#f59e0b",whiteSpace:"nowrap"}}>ab {startOf(x).slice(0,4)}</span>}
   <input type="number" value={a.weight} min={0} max={100} onChange={e=>setW(a.ticker,+e.target.value)} style={{width:38,padding:"2px 4px",fontSize:11,textAlign:"right",fontFamily:"monospace",fontWeight:700,background:"#080c1a",border:"1px solid #1a2240",borderRadius:5,color:"#e0e4f0",outline:"none"}}/>
   <span style={{fontSize:8,color:"#5a6488"}}>%</span>
   <div style={{display:"flex",gap:1}}>{[1,2,3].map(l=><button key={l} onClick={()=>setL(a.ticker,l)} style={{...S.btn,padding:"1px 4px",fontSize:8,background:lv===l?["","#3b82f622","#f59e0b22","#ef444422"][l]:"#0d1225",color:lv===l?["","#3b82f6","#f59e0b","#ef4444"][l]:"#3a4468",border:"1px solid "+(lv===l?["","#3b82f644","#f59e0b44","#ef444444"][l]:"#141c38")}}>{l}×</button>)}</div>
