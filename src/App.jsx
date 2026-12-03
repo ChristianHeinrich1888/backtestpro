@@ -437,6 +437,8 @@ export default function App(){
   <span style={{width:5,height:5,borderRadius:"50%",background:a.cl,flexShrink:0}}/>
   <span style={{flex:1,fontSize:11,color:"#9aa1bd",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{a.n}</span>
   <span style={{fontSize:8,color:"#3a4468"}}>{a.c}</span>
+  {a.custom&&<><button onClick={e=>{e.stopPropagation();editAsset(a);}} title="Bearbeiten" aria-label="Bearbeiten" style={{background:"transparent",border:"none",color:"#3b82f6",cursor:"pointer",fontSize:11,padding:"0 2px"}}>✎</button>
+  <button onClick={e=>{e.stopPropagation();if(window.confirm(`„${a.n}“ löschen? Es wird auch aus allen Portfolios entfernt.`))removeAsset(a.t);}} title="Löschen" aria-label="Löschen" style={{background:"transparent",border:"none",color:"#4a5270",cursor:"pointer",fontSize:13,padding:"0 2px"}}>×</button></>}
   </div>);})}</div>
 
   <div style={{...S.lbl,marginBottom:5}}>ALLOKATION ({pf?.allocs.reduce((s,a)=>s+a.weight,0)||0}%)</div>
