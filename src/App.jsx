@@ -65,7 +65,12 @@ const BASE_A=[
 ];
 // Eigene Assets werden zur Laufzeit ergänzt (siehe setCustomAssets)
 let A=BASE_A;
-const setCustomAssets=list=>{A=[...BASE_A,...list.map(a=>a.h?{...a,hFirst:Object.keys(a.h).sort()[0]}:a)];};
+// Eigene Einträge mit dem Ticker eines eingebauten Assets ersetzen dieses (bearbeitete Standardwerte/Kurse)
+const BASE_T=new Set(BASE_A.map(a=>a.t));
+const isOverride=a=>!!a?.custom&&BASE_T.has(a.t);
+const setCustomAssets=list=>{const prep=a=>a.h?{...a,hFirst:Object.keys(a.h).sort()[0]}:a;
+  const ov=Object.fromEntries(list.filter(a=>BASE_T.has(a.t)).map(a=>[a.t,prep(a)]));
+  A=[...BASE_A.map(b=>ov[b.t]||b),...list.filter(a=>!BASE_T.has(a.t)).map(prep)];};
 // CSV mit Kursen einlesen (Yahoo, Investing.com, onvista, eigene Listen): Datum + Kurs je Zeile.
 // Ergebnis: Monatsrenditen {"YYYY-MM": r} aus dem jeweils letzten Kurs des Monats.
 // Zahlenformat wird für die ganze Spalte bestimmt ("de": 1.234,56 · "en": 1,234.56),
@@ -308,7 +313,7 @@ export default function App(){
   // Eigene Assets: auf dem Server gespeichert (gleich auf allen Geräten), lokal als Zwischenspeicher
   const [custom,setCustom]=useState(()=>{try{const l=JSON.parse(localStorage.getItem(CUSTOM_KEY)||"[]");setCustomAssets(l);return l;}catch(e){return[];}});
   const [showAdd,setShowAdd]=useState(false);
-  const emptyForm={t:"",n:"",c:"",r:"",v:"",since:"",cl:ASSET_COLORS[0],edit:null,h:null,hInfo:""};
+  const emptyForm={t:"",n:"",c:"",r:"",v:"",since:"",cl:ASSET_COLORS[0],edit:null,base:false,h:null,hInfo:""};
   const [form,setForm]=useState(emptyForm);
   const [formErr,setFormErr]=useState("");
   const [syncMsg,setSyncMsg]=useState("");
@@ -324,16 +329,17 @@ export default function App(){
     if(since!==null&&(isNaN(since)||since<1900||since>2100))return setFormErr("Verfügbar ab: Jahr zwischen 1900 und 2100.");
     if(form.edit!==t&&A.some(a=>a.t===t))return setFormErr("Diesen Ticker gibt es schon.");
     const asset={t,n:n.slice(0,80),c:c.slice(0,30),r:r/100,v:v/100,cl:form.cl,custom:true,...(since?{since}:{}),...(form.h?{h:form.h}:{})};
-    const list=form.edit?custom.map(a=>a.t===form.edit?asset:a):[...custom,asset];
+    const list=form.edit&&custom.some(a=>a.t===form.edit)?custom.map(a=>a.t===form.edit?asset:a):[...custom,asset];
     if(form.edit&&form.edit!==t)setPfs(ps=>ps.map(p=>({...p,allocs:p.allocs.map(a=>a.ticker===form.edit?{...a,ticker:t}:a)})));
     storeCustom(list);setForm({...emptyForm,cl:ASSET_COLORS[list.length%ASSET_COLORS.length]});setFormErr("");setShowAdd(false);
   };
-  const editAsset=a=>{const ks=a.h?Object.keys(a.h).sort():[];setForm({t:a.t,n:a.n,c:a.c,r:+(a.r*100).toFixed(2),v:+(a.v*100).toFixed(2),since:a.since||"",cl:a.cl,edit:a.t,h:a.h||null,hInfo:ks.length?`Echte Kurse: ${ks.length} Monate (${ks[0]} bis ${ks[ks.length-1]})`:""});setFormErr("");setShowAdd(true);};
+  const editAsset=a=>{const ks=a.h?Object.keys(a.h).sort():[];setForm({t:a.t,n:a.n,c:a.c,r:+(a.r*100).toFixed(2),v:+(a.v*100).toFixed(2),since:a.since||"",cl:a.cl,edit:a.t,base:BASE_T.has(a.t),h:a.h||null,hInfo:ks.length?`Echte Kurse: ${ks.length} Monate (${ks[0]} bis ${ks[ks.length-1]})`:""});setFormErr("");setShowAdd(true);};
   const onCsv=async e=>{const f=e.target.files?.[0];e.target.value="";if(!f)return;
     try{const p=parsePriceCsv(await f.text());
       setForm(fm=>({...fm,h:p.h,r:+(p.cagr*100).toFixed(2),v:+(p.vol*100).toFixed(2),since:fm.since||+p.first.slice(0,4),
         hInfo:`Echte Kurse: ${p.months} Monate (${p.first} bis ${p.last}), Spalte „${p.col}“, ${(p.cagr*100).toFixed(1)} % p.a., Vol. ${(p.vol*100).toFixed(1)} %`}));setFormErr("");}
     catch(x){setFormErr("CSV nicht lesbar: "+x.message);}};
+  const resetAsset=t=>storeCustom(custom.filter(a=>a.t!==t));
   const removeAsset=t=>{storeCustom(custom.filter(a=>a.t!==t));setPfs(ps=>ps.map(p=>({...p,allocs:p.allocs.filter(a=>a.ticker!==t)})));};
 
   // Load saved list on mount
@@ -418,8 +424,9 @@ export default function App(){
   <input value={sq} onChange={e=>setSq(e.target.value)} placeholder="Asset suchen..." style={{width:"100%",background:"#080c1a",border:"1px solid #1a2240",borderRadius:8,padding:"7px 10px",color:"#e0e4f0",fontSize:12,outline:"none",marginBottom:8}}/>
   <button onClick={()=>{if(showAdd){setShowAdd(false);}else{setForm({...emptyForm,cl:ASSET_COLORS[custom.length%ASSET_COLORS.length]});setFormErr("");setShowAdd(true);}}} style={{...S.btn,width:"100%",marginBottom:8,background:showAdd?"#141c38":"#3b82f615",color:"#3b82f6",border:"1px dashed #3b82f655"}}>{showAdd?"Schließen":"+ Eigenes Asset"}</button>
   {showAdd&&<div style={{...S.card,marginBottom:10,display:"grid",gap:6,minWidth:0}}>
-  <div style={{...S.lbl}}>{form.edit?"Asset bearbeiten":"Neues Asset"}</div>
-  {[["t","Ticker","z. B. EXSA.DE"],["n","Name","z. B. iShares STOXX Europe 600"]].map(([k,l,ph])=><label key={k} style={{display:"grid",gap:2,fontSize:10,color:"#7a84a8",minWidth:0}}>{l}<input value={form[k]} placeholder={ph} onChange={e=>setForm(f=>({...f,[k]:e.target.value}))} style={{width:"100%",minWidth:0,background:"#080c1a",border:"1px solid #1a2240",borderRadius:6,padding:"5px 8px",color:"#e0e4f0",fontSize:12,outline:"none"}}/></label>)}
+  <div style={{...S.lbl}}>{form.base?"Eingebautes Asset anpassen":form.edit?"Asset bearbeiten":"Neues Asset"}</div>
+  {form.base&&<div style={{fontSize:9,color:"#4a5270",lineHeight:1.4}}>Deine Änderungen ersetzen die Standardwerte. Mit ↺ in der Liste stellst du das Original wieder her.</div>}
+  {[["t","Ticker","z. B. EXSA.DE"],["n","Name","z. B. iShares STOXX Europe 600"]].map(([k,l,ph])=><label key={k} style={{display:"grid",gap:2,fontSize:10,color:"#7a84a8",minWidth:0}}>{l}<input value={form[k]} placeholder={ph} disabled={k==="t"&&form.base} onChange={e=>setForm(f=>({...f,[k]:e.target.value}))} style={{width:"100%",minWidth:0,background:"#080c1a",border:"1px solid #1a2240",borderRadius:6,padding:"5px 8px",color:"#e0e4f0",fontSize:12,outline:"none"}}/></label>)}
   <label style={{display:"grid",gap:2,fontSize:10,color:"#7a84a8",minWidth:0}}>Kategorie<input list="bt-cats" value={form.c} placeholder="z. B. Europa (bestimmt das Krisenverhalten)" onChange={e=>setForm(f=>({...f,c:e.target.value}))} style={{width:"100%",minWidth:0,background:"#080c1a",border:"1px solid #1a2240",borderRadius:6,padding:"5px 8px",color:"#e0e4f0",fontSize:12,outline:"none"}}/></label>
   <datalist id="bt-cats">{cats().map(c=><option key={c} value={c}/>)}</datalist>
   <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:6}}>
@@ -435,12 +442,13 @@ export default function App(){
   <div style={{fontSize:9,color:"#4a5270",lineHeight:1.4}}>{form.h?"Im Backtest gelten die echten Monatsrenditen. Vor dem ersten Kurs liefert das Asset 0 %, nach dem letzten wird mit Rendite und Volatilität weitersimuliert.":"Ohne Kurse wird der Verlauf wie bei den übrigen Assets aus Rendite und Volatilität simuliert. Vor dem Jahr unter „Verfügbar ab“ liefert das Asset 0 %."}</div>
   <button onClick={saveAsset} style={{...S.btn,background:"#3b82f6",color:"#fff"}}>{form.edit?"Änderungen speichern":"Asset hinzufügen"}</button>
   {custom.length>0&&<div style={{borderTop:"1px solid #141c38",paddingTop:6,display:"grid",gap:3}}>
-  <div style={{...S.lbl}}>Eigene Assets ({custom.length})</div>
+  <div style={{...S.lbl}}>Eigene und angepasste Assets ({custom.length})</div>
   {custom.map(a=><div key={a.t} style={{display:"flex",alignItems:"center",gap:6,fontSize:11}}>
   <span style={{width:6,height:6,borderRadius:"50%",background:a.cl,flexShrink:0}}/>
   <span style={{flex:1,color:"#9aa1bd",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{a.n} <span style={{color:"#4a5270"}}>{(a.r*100).toFixed(1)}% / {(a.v*100).toFixed(1)}%{a.h?" · echte Kurse":""}</span></span>
   <button onClick={()=>editAsset(a)} aria-label="Bearbeiten" title="Bearbeiten" style={{background:"transparent",border:"none",color:"#3b82f6",cursor:"pointer",fontSize:12}}>✎</button>
-  <button onClick={()=>removeAsset(a.t)} aria-label="Löschen" style={{background:"transparent",border:"none",color:"#4a5270",cursor:"pointer",fontSize:13}}>×</button>
+  {isOverride(a)?<button onClick={()=>resetAsset(a.t)} aria-label="Original wiederherstellen" title="Original wiederherstellen" style={{background:"transparent",border:"none",color:"#f59e0b",cursor:"pointer",fontSize:12}}>↺</button>
+  :<button onClick={()=>removeAsset(a.t)} aria-label="Löschen" style={{background:"transparent",border:"none",color:"#4a5270",cursor:"pointer",fontSize:13}}>×</button>}
   </div>)}</div>}
   {syncMsg&&<div style={{fontSize:10,color:"#f59e0b"}}>{syncMsg}</div>}
   </div>}
@@ -452,8 +460,9 @@ export default function App(){
   <span style={{width:5,height:5,borderRadius:"50%",background:a.cl,flexShrink:0}}/>
   <span style={{flex:1,fontSize:11,color:"#9aa1bd",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{a.n}</span>
   <span style={{fontSize:8,color:"#3a4468"}}>{a.c}{startOf(a)?` · ab ${startOf(a)}`:""}</span>
-  {a.custom&&<><button onClick={e=>{e.stopPropagation();editAsset(a);}} title="Bearbeiten" aria-label="Bearbeiten" style={{background:"transparent",border:"none",color:"#3b82f6",cursor:"pointer",fontSize:11,padding:"0 2px"}}>✎</button>
-  <button onClick={e=>{e.stopPropagation();if(window.confirm(`„${a.n}“ löschen? Es wird auch aus allen Portfolios entfernt.`))removeAsset(a.t);}} title="Löschen" aria-label="Löschen" style={{background:"transparent",border:"none",color:"#4a5270",cursor:"pointer",fontSize:13,padding:"0 2px"}}>×</button></>}
+  <button onClick={e=>{e.stopPropagation();editAsset(a);}} title="Bearbeiten" aria-label="Bearbeiten" style={{background:"transparent",border:"none",color:a.custom?"#3b82f6":"#2a3460",cursor:"pointer",fontSize:11,padding:"0 2px"}}>✎</button>
+  {isOverride(a)?<button onClick={e=>{e.stopPropagation();if(window.confirm(`Originalwerte für „${a.n}“ wiederherstellen?`))resetAsset(a.t);}} title="Original wiederherstellen" aria-label="Original wiederherstellen" style={{background:"transparent",border:"none",color:"#f59e0b",cursor:"pointer",fontSize:12,padding:"0 2px"}}>↺</button>
+  :a.custom&&<button onClick={e=>{e.stopPropagation();if(window.confirm(`„${a.n}“ löschen? Es wird auch aus allen Portfolios entfernt.`))removeAsset(a.t);}} title="Löschen" aria-label="Löschen" style={{background:"transparent",border:"none",color:"#4a5270",cursor:"pointer",fontSize:13,padding:"0 2px"}}>×</button>}
   </div>);})}</div>
 
   {(()=>{const sw=pf?.allocs.reduce((s,a)=>s+a.weight,0)||0;return(<>
@@ -602,7 +611,18 @@ export default function App(){
   <span style={{width:5,height:5,borderRadius:"50%",background:ar.color,display:"inline-block",marginRight:4}}/>{ar.name}</td>
   {ar.yearly.map(y=>{const p=y.return>=0;const i=Math.min(Math.abs(y.return)*2.5,1);return(
   <td key={y.year} style={{padding:"4px 3px",textAlign:"center",fontFamily:"monospace",fontSize:10,fontWeight:600,color:p?"#4ade80":"#f87171",background:p?`rgba(34,197,94,${.03+i*.12})`:`rgba(239,68,68,${.03+i*.12})`}}>{P(y.return)}</td>);})}
-  </tr></tbody></table></div>}
+  </tr>
+  {pf?.allocs.length>0&&<tr><td colSpan={ar.yearly.length+1} style={{padding:"8px 8px 2px",fontSize:9,fontWeight:700,color:"#5a6488",textTransform:"uppercase",letterSpacing:.5,position:"sticky",left:0}}>Bestandteile</td></tr>}
+  {pf?.allocs.map(a=>{const x=getA(a.ticker);if(!x)return null;const rs=cache[a.ticker]||[];const lv=a.leverage||1;const st=startOf(x);const sy=st?+st.slice(0,4):null;return(
+  <tr key={a.ticker} style={{borderTop:"1px solid #111830"}}>
+  <td style={{padding:"4px 8px",fontSize:10,color:"#9aa1bd",position:"sticky",left:0,background:"#0d1225",zIndex:2,whiteSpace:"nowrap",maxWidth:190,overflow:"hidden",textOverflow:"ellipsis"}} title={x.n}>
+  <span style={{width:5,height:5,borderRadius:"50%",background:x.cl,display:"inline-block",marginRight:4}}/>{x.n} <span style={{color:"#4a5270"}}>{a.weight}%{lv>1?` · ${lv}×`:""}</span></td>
+  {ar.yearly.map((y,yi)=>{if(sy&&y.year<sy)return <td key={y.year} style={{textAlign:"center",fontSize:10,color:"#2a3460"}}>–</td>;
+    let c=1;for(let m=yi*12;m<Math.min((yi+1)*12,rs.length);m++)c*=1+lv*(rs[m]||0)-(lv-1)*.04/12;const r=c-1;const p=r>=0;const i=Math.min(Math.abs(r)*2.5,1);return(
+  <td key={y.year} style={{padding:"3px",textAlign:"center",fontFamily:"monospace",fontSize:9,color:p?"#4ade80":"#f87171",background:p?`rgba(34,197,94,${.02+i*.09})`:`rgba(239,68,68,${.02+i*.09})`}}>{P(r)}</td>);})}
+  </tr>);})}
+  </tbody></table>
+  <div style={{padding:"6px 8px",fontSize:9,color:"#4a5270"}}>Bestandteile: Jahresrendite des einzelnen Assets (bei Hebel inkl. Hebel und Finanzierungskosten), ohne Rebalancing-Effekte. „–“ = Asset im Jahr noch nicht verfügbar.</div></div>}
 
   {tab==="compare"&&(results.filter(r=>r.metrics.cagr!==undefined).length>1?
   <div style={{overflowX:"auto",...S.card,padding:0}}>
