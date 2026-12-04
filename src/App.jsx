@@ -87,6 +87,12 @@ function parseDate(x,ord="dm"){x=String(x).trim().replace(/"/g,"");let m;
   if((m=x.match(/^(\d{1,2})\.(\d{1,2})\.(\d{2,4})/)))return[+m[3]<100?2000+ +m[3]:+m[3],+m[2],+m[1]];
   if((m=x.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/)))return ord==="dm"?[+m[3],+m[2],+m[1]]:[+m[3],+m[1],+m[2]];
   if((m=x.match(/^(\d{1,2})\/(\d{4})$/)))return[+m[2],+m[1],28];
+  // Monatsnamen (MSCI-, Stoxx- und andere Exporte): "Dec 29, 1978", "29 Dec 1978", "29. Dez. 2020", "Dez 2020"
+  const mi=w=>{w=w.toLowerCase().replace(/\./g,"").replace("ä","a");const n=["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"],d=["jan","feb","mar","apr","mai","jun","jul","aug","sep","okt","nov","dez"];
+    let i=n.findIndex(k=>w.startsWith(k));if(i<0)i=d.findIndex(k=>w.startsWith(k));return i<0?0:i+1;};
+  if((m=x.match(/^([A-Za-zäÄ]{3,9})\.?\s+(\d{1,2}),?\s+(\d{4})/))&&mi(m[1]))return[+m[3],mi(m[1]),+m[2]];
+  if((m=x.match(/^(\d{1,2})\.?[\s-]+([A-Za-zäÄ]{3,9})\.?[\s-]+(\d{4})/))&&mi(m[2]))return[+m[3],mi(m[2]),+m[1]];
+  if((m=x.match(/^([A-Za-zäÄ]{3,9})\.?[\s-]+(\d{4})$/))&&mi(m[1]))return[+m[2],mi(m[1]),28];
   return null;}
 // Spalten aufteilen, Anführungszeichen beachten ("1,23" bei Komma als Trenner)
 function splitCsv(l,sep){const out=[];let cur="",q=false;for(const ch of l){if(ch==='"'){q=!q;continue;}if(ch===sep&&!q){out.push(cur);cur="";}else cur+=ch;}out.push(cur);return out;}
@@ -95,12 +101,15 @@ function parsePriceCsv(text){
   if(lines.length<3)throw new Error("Die Datei enthält zu wenige Zeilen.");
   const sep=[";","\t",","].map(c=>[c,lines.slice(0,5).reduce((n,l)=>n+splitCsv(l,c).length-1,0)]).sort((a,b)=>b[1]-a[1])[0][0];
   const rowsRaw=lines.map(l=>splitCsv(l,sep));
-  const head=rowsRaw[0].map(h=>h.trim().toLowerCase());
-  const hasHead=!parseDate(rowsRaw[0][0]);
+  // Titelzeilen (z. B. bei MSCI-Exporten) überspringen: Daten beginnen in der ersten Zeile mit Datum
+  const firstData=rowsRaw.findIndex(r=>parseDate(r[0]));
+  if(firstData<0)throw new Error("Kein Datum in der ersten Spalte gefunden.");
+  const hasHead=firstData>0;
+  const head=(hasHead?rowsRaw[firstData-1]:rowsRaw[0]).map(h=>h.trim().toLowerCase());
   let col=1;
   if(hasHead){const pref=["adj close","adj. close","schlusskurs","schluss","close","zuletzt","kurs","price","preis","nav","value","wert"];
     for(const p of pref){const i=head.findIndex(h=>h===p||h.startsWith(p));if(i>0){col=i;break;}}}
-  const body=rowsRaw.slice(hasHead?1:0);
+  const body=rowsRaw.slice(firstData);
   const loc=numLocale(body.map(c=>c[col]||""),sep),dord=dateOrder(body.map(c=>c[0]),sep);
   const byMonth={};let rows=0;
   for(const c of body){const d=parseDate(c[0],dord);const v=parseNum(c[col]||"",loc);
@@ -419,7 +428,7 @@ export default function App(){
   <div style={{display:"grid",gap:4}}>
   <label style={{...S.btn,display:"block",textAlign:"center",background:"#141c38",color:"#9aa1bd",border:"1px solid #1a2240",fontWeight:600}}>Kurse hochladen (CSV)<input type="file" accept=".csv,.txt,text/csv" onChange={onCsv} style={{display:"none"}}/></label>
   {form.hInfo?<div style={{fontSize:10,color:"#22c55e",lineHeight:1.4}}>{form.hInfo} <button onClick={()=>setForm(f=>({...f,h:null,hInfo:""}))} style={{background:"transparent",border:"none",color:"#4a5270",cursor:"pointer",fontSize:10,textDecoration:"underline"}}>entfernen</button></div>
-  :<div style={{fontSize:9,color:"#4a5270",lineHeight:1.4}}>Optional: je Zeile Datum und Kurs, täglich oder monatlich (z. B. Export von Yahoo Finance, Investing.com, onvista). Rendite, Volatilität und „Verfügbar ab“ werden daraus berechnet.</div>}
+  :<div style={{fontSize:9,color:"#4a5270",lineHeight:1.4}}>Optional: je Zeile Datum und Kurs, täglich oder monatlich (z. B. Export von Yahoo Finance, Investing.com, onvista oder Indexdaten von MSCI). Rendite, Volatilität und „Verfügbar ab“ werden daraus berechnet.</div>}
   </div>
   <div style={{display:"flex",gap:5,alignItems:"center"}}>{ASSET_COLORS.map(c=><button key={c} aria-label={"Farbe "+c} onClick={()=>setForm(f=>({...f,cl:c}))} style={{width:16,height:16,borderRadius:"50%",background:c,border:form.cl===c?"2px solid #e0e4f0":"2px solid transparent",cursor:"pointer"}}/>)}</div>
   {formErr&&<div style={{fontSize:11,color:"#ef4444"}}>{formErr}</div>}
