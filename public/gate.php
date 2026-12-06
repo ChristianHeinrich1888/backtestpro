@@ -129,6 +129,31 @@ if (($_GET['api'] ?? '') === 'assets') {
     out(is_array($d) ? $d : []);
 }
 
+// Gespeicherte Zusammensetzungen (Speichern/Laden): {name: JSON-Text}, als Punkt-Datei in diesem Ordner
+if (($_GET['api'] ?? '') === 'saved') {
+    $file = __DIR__ . '/.saved-portfolios.json';
+    $d = is_file($file) ? json_decode((string)file_get_contents($file), true) : [];
+    if (!is_array($d)) $d = [];
+    if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+        if (($_SERVER['HTTP_X_BACKTEST'] ?? '') !== '1') fail(403, 'Anfrage nicht von der App.');
+        $raw = file_get_contents('php://input') ?: '';
+        if (strlen($raw) > 1000000) fail(413, 'Zu groß.');
+        $in = json_decode($raw, true);
+        $k = is_array($in) ? (string)($in['key'] ?? '') : '';
+        if (!preg_match('/^bt:.{1,120}$/su', $k)) fail(400, 'Ungültiger Name.');
+        if (!empty($in['delete'])) { unset($d[$k]); }
+        else {
+            $v = $in['value'] ?? null;
+            if (!is_string($v) || !is_array(json_decode($v, true))) fail(400, 'Ungültige Daten.');
+            if (!isset($d[$k]) && count($d) >= 300) fail(400, 'Zu viele gespeicherte Einträge.');
+            $d[$k] = $v;
+        }
+        if (file_put_contents($file, json_encode($d, JSON_UNESCAPED_UNICODE), LOCK_EX) === false) fail(500, 'Konnte nicht speichern.');
+        out(['ok' => true]);
+    }
+    out((object)$d);
+}
+
 // Angemeldet: angefragte Datei aus diesem Ordner ausliefern
 $f = (string)($_GET['f'] ?? '');
 if ($f === '' || str_ends_with($f, '/')) $f .= 'index.html';
