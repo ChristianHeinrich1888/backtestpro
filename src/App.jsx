@@ -216,15 +216,18 @@ function sim(allocs,sY,eY,init,mo,cache,reb="none",rule=null,tx=null){
   let curAlloc=def;
   // Renditen zeitgewichtet: Sparraten zählen nicht als Gewinn (Index startet bei 1)
   let prevVal=init,idx=1,idxPeak=1;
+  // Renditebeitrag je Asset und Jahr in Prozentpunkten (Summe = Jahresrendite): Monatsbeitrag × bisheriges Jahreswachstum
+  const contrib={},gainSum={};let yG=1;
   let cashBucket=init*cashW(def);
   for(let m=0;m<months;m++){
     if(m%12===0)fbLeft=fb;
     const al=getAlloc(rule,m,sY,def,res);
     (al||[]).forEach(a=>{lev[a.t]=a.l;});
     const total=Object.values(pos).reduce((s,q)=>s+q.v,0)+cashBucket;
+    const before=taxPaid;if(m%12===0)yG=1;
     const doRebal=rebM>0&&m>0&&m%rebM===0;
     if(al!==curAlloc||doRebal){
-      curAlloc=al;const before=taxPaid;
+      curAlloc=al;
       cashBucket=rebalance(al,total+mo);
       if(taxPaid>before){const y=sY+Math.floor(m/12);taxYear[y]=(taxYear[y]||0)+taxPaid-before;}
     }else{
@@ -232,11 +235,15 @@ function sim(allocs,sY,eY,init,mo,cache,reb="none",rule=null,tx=null){
       if(!curAlloc){cashBucket+=mo;}
       else{curAlloc.forEach(a=>buy(a.t,mo*a.w));cashBucket+=mo*cashW(curAlloc);}
     }
+    const gain={_cash:cashBucket*.002/12,_tax:-(taxPaid-before)};
     cashBucket*=(1+.002/12);
-    for(const t in pos){const q=pos[t];if(q.v<=0)continue;const r=(cache[t]||[])[m]||0,l=lev[t]||1;q.v*=(1+l*r-(l-1)*borrow);if(q.v<0)q.v=0;}
+    for(const t in pos){const q=pos[t];if(q.v<=0)continue;const r=(cache[t]||[])[m]||0,l=lev[t]||1;const v0=q.v;q.v*=(1+l*r-(l-1)*borrow);if(q.v<0)q.v=0;gain[t]=q.v-v0;}
     let val=Object.values(pos).reduce((s,q)=>s+q.v,0)+cashBucket;
     if(val<0)val=0;peak=Math.max(peak,val);
-    const base=prevVal+mo,r=base>0?val/base-1:0;idx*=1+r;idxPeak=Math.max(idxPeak,idx);prevVal=val;
+    const base=prevVal+mo,r=base>0?val/base-1:0;
+    if(base>0){const y=sY+Math.floor(m/12),cy=contrib[y]||(contrib[y]={});for(const k in gain)if(gain[k])cy[k]=(cy[k]||0)+gain[k]/base*yG;}
+    for(const k in gain)if(gain[k])gainSum[k]=(gainSum[k]||0)+gain[k];
+    yG*=1+r;idx*=1+r;idxPeak=Math.max(idxPeak,idx);prevVal=val;
     hist.push({date:new Date(sY,m,1),value:val,ret:r,idx,drawdown:idxPeak>0?(idx-idxPeak)/idxPeak:0});
   }
   const val=hist.length?hist[hist.length-1].value:init;
@@ -246,7 +253,7 @@ function sim(allocs,sY,eY,init,mo,cache,reb="none",rule=null,tx=null){
   const neg=rets.filter(r=>r<0),dv=neg.length?Math.sqrt(_.meanBy(neg,r=>r**2))*Math.sqrt(12):0;
   const maxDD=_.min(hist.map(h=>h.drawdown))||0;
   const yearly=[];for(let y=0;y<yrs;y++){let c=1;for(let i=y*12;i<Math.min((y+1)*12,months);i++)c*=1+hist[i].ret;yearly.push({year:sY+y,return:c-1});}
-  return{hist,yearly,taxYear,metrics:{taxPaid,cagr,vol,sharpe:vol>0?(cagr-.02)/vol:0,sortino:dv>0?(cagr-.02)/dv:0,calmar:maxDD<0?cagr/Math.abs(maxDD):0,maxDD,endVal:val,invested:ti,profit:val-ti}};
+  return{hist,yearly,taxYear,contrib,gainSum,metrics:{taxPaid,cagr,vol,sharpe:vol>0?(cagr-.02)/vol:0,sortino:dv>0?(cagr-.02)/dv:0,calmar:maxDD<0?cagr/Math.abs(maxDD):0,maxDD,endVal:val,invested:ti,profit:val-ti}};
 }
 
 function optimize(assets,sY,eY,init,monthly,mode,reb,useLev=true,constraints=null,iters=6000){
@@ -359,6 +366,7 @@ export default function App(){
   const [showAdd,setShowAdd]=useState(false);
   const [tagEdit,setTagEdit]=useState(false);
   const [renaming,setRenaming]=useState(null);
+  const [yv,setYv]=useState("contrib");
   const [theme,setTheme]=useState(()=>{try{return localStorage.getItem("bt-theme")||"dark";}catch(e){return"dark";}});
   useEffect(()=>{document.documentElement.dataset.theme=theme;try{localStorage.setItem("bt-theme",theme);}catch(e){}},[theme]);
   const emptyForm={t:"",n:"",c:"",r:"",v:"",since:"",cl:ASSET_COLORS[0],edit:null,base:false,h:null,hInfo:"",g:"",tax:""};
@@ -676,27 +684,47 @@ export default function App(){
   <div style={S.card}><Chart datasets={results.filter(r=>r.metrics.cagr!==undefined).map(r=>({name:r.name,color:r.color,hist:r.hist}))} mode={cm}/></div>
   </div>}
 
-  {tab==="yearly"&&<div style={{overflowX:"auto",...S.card,padding:0}}>
+  {tab==="yearly"&&<div>
+  <div style={{display:"flex",gap:4,marginBottom:8,alignItems:"center",flexWrap:"wrap"}}>
+  <span style={{...S.lbl,marginRight:4}}>Bestandteile zeigen</span>
+  {[{k:"ret",l:"Rendite des Assets"},{k:"contrib",l:"Beitrag zur Portfoliorendite"}].map(({k,l})=>
+  <button key={k} onClick={()=>setYv(k)} style={{...S.btn,fontSize:10,background:yv===k?"#3b82f620":"transparent",color:yv===k?"#3b82f6":"var(--c5a6488)",border:"1px solid "+(yv===k?"#3b82f644":"transparent")}}>{l}</button>)}</div>
+  {[...results.filter(r=>r.id===act),...results.filter(r=>r.id!==act)].map(r=>{const p0=pfs.find(x=>x.id===r.id);if(!p0)return null;
+  const heat=(v,strong)=>{const p=v>=0;const i=Math.min(Math.abs(v)*(strong?2.5:4),1);return{color:p?"var(--c4ade80)":"var(--cf87171)",background:p?`rgba(34,197,94,${.02+i*(strong?.12:.09)})`:`rgba(239,68,68,${.02+i*(strong?.12:.09)})`};};
+  const gs=r.gainSum||{},gTot=Object.values(gs).reduce((x,v)=>x+v,0);
+  const share=k=>gTot>0&&gs[k]!=null?(gs[k]/gTot*100).toFixed(0)+" %":"–";
+  const tdName={padding:"4px 8px",fontSize:10,color:"var(--c9aa1bd)",position:"sticky",left:0,background:"var(--c0d1225)",zIndex:2,whiteSpace:"nowrap",maxWidth:210,overflow:"hidden",textOverflow:"ellipsis"};
+  const tdEnd={padding:"3px 8px",textAlign:"right",fontFamily:"monospace",fontSize:10,color:"var(--c9aa1bd)",whiteSpace:"nowrap"};
+  const extra=[["_cash","Cash-Zinsen","#94a3b8"],["_tax","Steuern","#f97316"]].filter(([k])=>Object.values(r.contrib||{}).some(c=>Math.abs(c[k]||0)>.00005));
+  return(
+  <div key={r.id} style={{overflowX:"auto",...S.card,padding:0,marginBottom:12}}>
   <table style={{width:"100%",borderCollapse:"collapse"}}>
-  <thead><tr>{["Portfolio",...ar.yearly.map(y=>y.year)].map((h,i)=>
-  <th key={h} style={{padding:"6px 4px",textAlign:i===0?"left":"center",color:"var(--c5a6488)",fontSize:9,fontWeight:700,position:i===0?"sticky":"static",left:0,background:"var(--c0d1225)",zIndex:i===0?2:0}}>{h}</th>)}</tr></thead>
+  <thead><tr>{["Portfolio",...r.yearly.map(y=>y.year),"Anteil am Gewinn"].map((h,i,arr)=>
+  <th key={h} style={{padding:"6px 4px",textAlign:i===0?"left":i===arr.length-1?"right":"center",color:"var(--c5a6488)",fontSize:9,fontWeight:700,position:i===0?"sticky":"static",left:0,background:"var(--c0d1225)",zIndex:i===0?2:0,whiteSpace:"nowrap"}}>{h}</th>)}</tr></thead>
   <tbody><tr>
-  <td style={{padding:"6px 8px",fontWeight:700,fontSize:11,position:"sticky",left:0,background:"var(--c0d1225)",zIndex:2}}>
-  <span style={{width:5,height:5,borderRadius:"50%",background:ar.color,display:"inline-block",marginRight:4}}/>{ar.name}</td>
-  {ar.yearly.map(y=>{const p=y.return>=0;const i=Math.min(Math.abs(y.return)*2.5,1);return(
-  <td key={y.year} style={{padding:"4px 3px",textAlign:"center",fontFamily:"monospace",fontSize:10,fontWeight:600,color:p?"var(--c4ade80)":"var(--cf87171)",background:p?`rgba(34,197,94,${.03+i*.12})`:`rgba(239,68,68,${.03+i*.12})`}}>{P(y.return)}</td>);})}
+  <td style={{padding:"6px 8px",fontWeight:700,fontSize:11,position:"sticky",left:0,background:"var(--c0d1225)",zIndex:2,whiteSpace:"nowrap"}}>
+  <span style={{width:5,height:5,borderRadius:"50%",background:r.color,display:"inline-block",marginRight:4}}/>{r.name}</td>
+  {r.yearly.map(y=><td key={y.year} style={{padding:"4px 3px",textAlign:"center",fontFamily:"monospace",fontSize:10,fontWeight:600,...heat(y.return,true)}}>{P(y.return)}</td>)}
+  <td style={{...tdEnd,fontWeight:700}}>{$(gTot)}</td>
   </tr>
-  {pf?.allocs.length>0&&<tr><td colSpan={ar.yearly.length+1} style={{padding:"8px 8px 2px",fontSize:9,fontWeight:700,color:"var(--c5a6488)",textTransform:"uppercase",letterSpacing:.5,position:"sticky",left:0}}>Bestandteile</td></tr>}
-  {pf?.allocs.map(a=>{const x=getA(a.ticker);if(!x)return null;const rs=cache[a.ticker]||[];const lv=a.leverage||1;const st=startOf(x);const sy=st?+st.slice(0,4):null;return(
+  {p0.allocs.length>0&&<tr><td colSpan={r.yearly.length+2} style={{padding:"8px 8px 2px",fontSize:9,fontWeight:700,color:"var(--c5a6488)",textTransform:"uppercase",letterSpacing:.5,position:"sticky",left:0}}>{yv==="contrib"?"Beitrag in Prozentpunkten":"Rendite der Bestandteile"}</td></tr>}
+  {p0.allocs.map(a=>{const x=getA(a.ticker);if(!x)return null;const rs=cache[a.ticker]||[];const lv=a.leverage||1;const st=startOf(x);const sy=st?+st.slice(0,4):null;return(
   <tr key={a.ticker} style={{borderTop:"1px solid var(--c111830)"}}>
-  <td style={{padding:"4px 8px",fontSize:10,color:"var(--c9aa1bd)",position:"sticky",left:0,background:"var(--c0d1225)",zIndex:2,whiteSpace:"nowrap",maxWidth:190,overflow:"hidden",textOverflow:"ellipsis"}} title={x.n}>
-  <span style={{width:5,height:5,borderRadius:"50%",background:x.cl,display:"inline-block",marginRight:4}}/>{x.n} <span style={{color:"var(--c4a5270)"}}>{a.weight}%{lv>1?` · ${lv}×`:""}</span></td>
-  {ar.yearly.map((y,yi)=>{if(sy&&y.year<sy)return <td key={y.year} style={{textAlign:"center",fontSize:10,color:"var(--c2a3460)"}}>–</td>;
-    let c=1;for(let m=yi*12;m<Math.min((yi+1)*12,rs.length);m++)c*=1+lv*(rs[m]||0)-(lv-1)*.04/12;const r=c-1;const p=r>=0;const i=Math.min(Math.abs(r)*2.5,1);return(
-  <td key={y.year} style={{padding:"3px",textAlign:"center",fontFamily:"monospace",fontSize:9,color:p?"var(--c4ade80)":"var(--cf87171)",background:p?`rgba(34,197,94,${.02+i*.09})`:`rgba(239,68,68,${.02+i*.09})`}}>{P(r)}</td>);})}
+  <td style={tdName} title={x.n}><span style={{width:5,height:5,borderRadius:"50%",background:x.cl,display:"inline-block",marginRight:4}}/>{x.n} <span style={{color:"var(--c4a5270)"}}>{a.weight}%{lv>1?` · ${lv}×`:""}</span></td>
+  {r.yearly.map((y,yi)=>{if(sy&&y.year<sy)return <td key={y.year} style={{textAlign:"center",fontSize:10,color:"var(--c2a3460)"}}>–</td>;
+    let v;if(yv==="contrib"){v=(r.contrib?.[y.year]||{})[a.ticker]||0;}else{let c=1;for(let m=yi*12;m<Math.min((yi+1)*12,rs.length);m++)c*=1+lv*(rs[m]||0)-(lv-1)*.04/12;v=c-1;}
+    return <td key={y.year} style={{padding:"3px",textAlign:"center",fontFamily:"monospace",fontSize:9,...heat(v,false)}}>{yv==="contrib"?(v*100).toFixed(1):P(v)}</td>;})}
+  <td style={tdEnd} title={gs[a.ticker]!=null?$(gs[a.ticker]):""}>{share(a.ticker)}</td>
   </tr>);})}
-  </tbody></table>
-  <div style={{padding:"6px 8px",fontSize:9,color:"var(--c4a5270)"}}>Bestandteile: Jahresrendite des einzelnen Assets (bei Hebel inkl. Hebel und Finanzierungskosten), ohne Rebalancing-Effekte. „–“ = Asset im Jahr noch nicht verfügbar.</div></div>}
+  {extra.map(([k,l,c])=><tr key={k} style={{borderTop:"1px solid var(--c111830)"}}>
+  <td style={tdName}><span style={{width:5,height:5,borderRadius:"50%",background:c,display:"inline-block",marginRight:4}}/>{l}</td>
+  {r.yearly.map(y=>{const v=(r.contrib?.[y.year]||{})[k]||0;return <td key={y.year} style={{padding:"3px",textAlign:"center",fontFamily:"monospace",fontSize:9,...(yv==="contrib"&&v?heat(v,false):{color:"var(--c2a3460)"})}}>{yv==="contrib"?(v?(v*100).toFixed(1):"–"):"–"}</td>;})}
+  <td style={tdEnd} title={gs[k]!=null?$(gs[k]):""}>{share(k)}</td>
+  </tr>)}
+  </tbody></table></div>);})}
+  <div style={{padding:"0 4px",fontSize:9,color:"var(--c4a5270)",lineHeight:1.5}}>
+  {yv==="contrib"?"Beitrag: wie viele Prozentpunkte der Jahresrendite des Portfolios auf das Asset entfallen (Gewicht × Rendite, inkl. Umschichtungen im Jahr). Die Beiträge eines Jahres ergeben zusammen die Portfolio-Jahresrendite.":"Rendite: Jahresrendite des einzelnen Assets (bei Hebel inkl. Hebel und Finanzierungskosten), ohne Rebalancing-Effekte."} „–“ = Asset im Jahr noch nicht verfügbar. Anteil am Gewinn: Anteil des Assets am gesamten Kursgewinn in Euro über den ganzen Zeitraum (Wert in der Zeile Portfolio, Euro-Betrag je Asset beim Darüberfahren).</div>
+  </div>}
 
   {tab==="compare"&&(results.filter(r=>r.metrics.cagr!==undefined).length>1?
   <div style={{overflowX:"auto",...S.card,padding:0}}>
