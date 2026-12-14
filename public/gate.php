@@ -110,6 +110,8 @@ if (($_GET['api'] ?? '') === 'assets') {
             if (!is_numeric($r) || !is_numeric($v) || $r < -0.5 || $r > 2 || $v < 0 || $v > 3) fail(400, 'Ungültige Rendite oder Volatilität.');
             $x = ['t' => $t, 'n' => mb_substr(trim((string)($a['n'] ?? $t)), 0, 80), 'c' => mb_substr(trim((string)($a['c'] ?? 'Eigene')), 0, 30),
                   'r' => (float)$r, 'v' => (float)$v, 'cl' => $cl, 'custom' => true];
+            if (isset($a['g']) && is_string($a['g']) && trim($a['g']) !== '') $x['g'] = mb_substr(trim($a['g']), 0, 30);
+            if (isset($a['tax']) && is_numeric($a['tax']) && $a['tax'] >= 0 && $a['tax'] <= 60) $x['tax'] = (float)$a['tax'];
             if (isset($a['since']) && is_numeric($a['since']) && $a['since'] >= 1900 && $a['since'] <= 2100) $x['since'] = (int)$a['since'];
             if (isset($a['h'])) {
                 if (!is_array($a['h']) || count($a['h']) > 1500) fail(400, 'Ungültige Kursdaten.');

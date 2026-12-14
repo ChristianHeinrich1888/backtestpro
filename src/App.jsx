@@ -131,6 +131,7 @@ function parsePriceCsv(text){
 // Ab wann ein Asset im Backtest Renditen liefert (null = über den ganzen Zeitraum simuliert)
 const startOf=a=>a?.h?(a.hFirst||Object.keys(a.h).sort()[0]):a?.since?String(a.since):a?.c==="Crypto"?"2011":null;
 const cats=()=>[...new Set(A.map(a=>a.c))].sort();
+const tags=()=>[...new Set(A.map(a=>a.g||a.c))].sort((x,y)=>x.localeCompare(y,"de"));
 const CUSTOM_KEY="bt-custom-assets",CUSTOM_API="gate.php?api=assets";
 const ASSET_COLORS=["#f97316","#84cc16","#14b8a6","#a855f7","#ec4899","#eab308","#0ea5e9","#ef4444"];
 const getA=t=>A.find(a=>a.t===t);
@@ -175,37 +176,60 @@ function getAlloc(rule,m,sY,def,res){
   return def;
 }
 
-function sim(allocs,sY,eY,init,mo,cache,reb="none",rule=null){
+// Steuersatz in % je Wertpapier: eigener Wert (Feld tax) oder Standard: 26,375 % (Abgeltungsteuer + Soli),
+// physisches Gold und Krypto 0 % (nach einem Jahr Haltedauer steuerfrei)
+const taxOf=a=>{if(!a)return 26.375;if(a.tax!=null&&a.tax!=="")return +a.tax;const n=a.n||"";return a.c==="Crypto"||(/gold/i.test(n)&&!/miner|producer|minen/i.test(n))?0:26.375;};
+const tagOf=a=>a?.g||a?.c||"";
+
+function sim(allocs,sY,eY,init,mo,cache,reb="none",rule=null,tx=null){
   const months=(eY-sY+1)*12,rebM=REBAL[reb]?.m||0;
   // Gewichte über 100 % werden anteilig gekürzt; fehlt etwas zu 100 %, bleibt der Rest als Cash liegen
-  // (früher ging dieser Rest bei jedem Rebalancing verloren)
   const norm=arr=>{const s=arr.reduce((x,a)=>x+a.weight,0);const f=s>100?100/s:1;return arr.map(a=>({t:a.ticker,w:a.weight*f/100,l:a.leverage||1}));};
   const cashW=al=>al?Math.max(0,1-al.reduce((x,a)=>x+a.w,0)):1;
   const def=norm(allocs);
   const res=arr=>arr?.length?norm(arr):null;
   const borrow=.04/12;const hist=[];let peak=init;
-  // Per-asset buckets — initialize from default allocation
+  // Positionen je Wertpapier: Wert v und Einstandswert b (für die Steuer beim Verkauf)
+  const pos={};const lev={};
+  const buy=(t,x)=>{if(x<=0)return;const q=pos[t]||(pos[t]={v:0,b:0});q.v+=x;q.b+=x;};
+  const rate={};const rateOf=t=>t in rate?rate[t]:(rate[t]=tx?.on?taxOf(getA(t))/100:0);
+  const fb=tx?.on?Math.max(0,+tx.fb||0):0;
+  let lossPot=0,fbLeft=fb,taxPaid=0;const taxYear={};
+  // Steuer auf einen Verkauf: Gewinne zuerst mit Verlusttopf und Freibetrag verrechnen
+  const taxOn=(t,sell,st)=>{const q=pos[t];if(!q||q.v<=0||sell<=0)return 0;const r=rateOf(t);if(r<=0)return 0;
+    const g=sell*(1-q.b/q.v);if(g<0){st.loss+=-g;return 0;}
+    let x=g;const u=Math.min(x,st.loss);x-=u;st.loss-=u;const f=Math.min(x,st.fb);x-=f;st.fb-=f;return x*r;};
+  const rebalance=(al,total)=>{
+    let T=0,tgt={};
+    for(let k=0;k<4;k++){const net=Math.max(0,total-T);tgt={};(al||[]).forEach(a=>{tgt[a.t]=(tgt[a.t]||0)+a.w*net;});
+      const st={loss:lossPot,fb:fbLeft};let T2=0;for(const t in pos){const d=pos[t].v-(tgt[t]||0);if(d>0)T2+=taxOn(t,d,st);}
+      if(Math.abs(T2-T)<.01){T=T2;break;}T=T2;}
+    const net=Math.max(0,total-T);const st={loss:lossPot,fb:fbLeft};let paid=0;
+    for(const t in pos){const q=pos[t],g=tgt[t]||0;if(q.v>g){paid+=taxOn(t,q.v-g,st);q.b=q.v>0?q.b*g/q.v:0;q.v=g;}}
+    for(const t in tgt){const have=pos[t]?.v||0;if(tgt[t]>have)buy(t,tgt[t]-have);}
+    lossPot=st.loss;fbLeft=st.fb;taxPaid+=paid;return net*cashW(al);
+  };
+  def.forEach(a=>{lev[a.t]=a.l;buy(a.t,a.w*init);});
   let curAlloc=def;
-  let buckets=def.map(a=>a.w*init);
   let cashBucket=init*cashW(def);
   for(let m=0;m<months;m++){
+    if(m%12===0)fbLeft=fb;
     const al=getAlloc(rule,m,sY,def,res);
-    // If allocation changed (cycle rule) or rebalancing month → reset buckets to target weights
-    const total=buckets.reduce((s,v)=>s+v,0)+cashBucket;
+    (al||[]).forEach(a=>{lev[a.t]=a.l;});
+    const total=Object.values(pos).reduce((s,q)=>s+q.v,0)+cashBucket;
     const doRebal=rebM>0&&m>0&&m%rebM===0;
     if(al!==curAlloc||doRebal){
-      curAlloc=al;
-      if(!al){cashBucket=total+mo;buckets=def.map(()=>0);}
-      else{cashBucket=(total+mo)*cashW(al);buckets=al.map(a=>a.w*(total+mo));}
+      curAlloc=al;const before=taxPaid;
+      cashBucket=rebalance(al,total+mo);
+      if(taxPaid>before){const y=sY+Math.floor(m/12);taxYear[y]=(taxYear[y]||0)+taxPaid-before;}
     }else{
-      // distribute monthly contribution by current target weights
+      // Sparrate nach Zielgewichten verteilen
       if(!curAlloc){cashBucket+=mo;}
-      else{curAlloc.forEach((a,idx)=>buckets[idx]+=mo*a.w);cashBucket+=mo*cashW(curAlloc);}
+      else{curAlloc.forEach(a=>buy(a.t,mo*a.w));cashBucket+=mo*cashW(curAlloc);}
     }
-    // Apply monthly returns per bucket
     cashBucket*=(1+.002/12);
-    if(curAlloc){curAlloc.forEach((a,idx)=>{const r=(cache[a.t]||[])[m]||0;buckets[idx]*=(1+a.l*r-(a.l-1)*borrow);if(buckets[idx]<0)buckets[idx]=0;});}
-    let val=buckets.reduce((s,v)=>s+v,0)+cashBucket;
+    for(const t in pos){const q=pos[t];if(q.v<=0)continue;const r=(cache[t]||[])[m]||0,l=lev[t]||1;q.v*=(1+l*r-(l-1)*borrow);if(q.v<0)q.v=0;}
+    let val=Object.values(pos).reduce((s,q)=>s+q.v,0)+cashBucket;
     if(val<0)val=0;peak=Math.max(peak,val);
     hist.push({date:new Date(sY,m,1),value:val,drawdown:peak>0?(val-peak)/peak:0});
   }
@@ -216,7 +240,7 @@ function sim(allocs,sY,eY,init,mo,cache,reb="none",rule=null){
   const neg=rets.filter(r=>r<0),dv=neg.length?Math.sqrt(_.meanBy(neg,r=>r**2))*Math.sqrt(12):0;
   const maxDD=_.min(hist.map(h=>h.drawdown))||0;
   const yearly=[];for(let y=0;y<yrs;y++){let c=1;for(let i=y*12;i<Math.min((y+1)*12,months);i++){const p=i>0?hist[i-1].value:init;c*=hist[i].value/p;}yearly.push({year:sY+y,return:c-1});}
-  return{hist,yearly,metrics:{cagr,vol,sharpe:vol>0?(cagr-.02)/vol:0,sortino:dv>0?(cagr-.02)/dv:0,calmar:maxDD<0?cagr/Math.abs(maxDD):0,maxDD,endVal:val,invested:ti,profit:val-ti}};
+  return{hist,yearly,taxYear,metrics:{taxPaid,cagr,vol,sharpe:vol>0?(cagr-.02)/vol:0,sortino:dv>0?(cagr-.02)/dv:0,calmar:maxDD<0?cagr/Math.abs(maxDD):0,maxDD,endVal:val,invested:ti,profit:val-ti}};
 }
 
 function optimize(assets,sY,eY,init,monthly,mode,reb,useLev=true,constraints=null,iters=6000){
@@ -277,14 +301,28 @@ const Chart=({datasets,mode})=>{
   return(
   <ResponsiveContainer width="100%" height={320}>
   <LineChart data={data} margin={{top:5,right:5,bottom:5,left:5}}>
-  <XAxis dataKey="date" tick={{fontSize:9,fill:"#5a6488"}} tickFormatter={v=>v.slice(0,4)} interval={Math.floor(data.length/8)}/>
-  <YAxis tick={{fontSize:9,fill:"#5a6488"}} tickFormatter={v=>mode==="dd"?v.toFixed(0)+"%":v>=1e3?(v/1e3).toFixed(0)+"k":v.toFixed(0)} width={48}/>
-  <Tooltip contentStyle={{background:"#0d1225",border:"1px solid #1e2844",borderRadius:8,fontSize:11}} formatter={(v,n)=>[mode==="dd"?v.toFixed(1)+"%":f(v),n]}/>
+  <XAxis dataKey="date" tick={{fontSize:9,fill:"var(--c5a6488)"}} tickFormatter={v=>v.slice(0,4)} interval={Math.floor(data.length/8)}/>
+  <YAxis tick={{fontSize:9,fill:"var(--c5a6488)"}} tickFormatter={v=>mode==="dd"?v.toFixed(0)+"%":v>=1e3?(v/1e3).toFixed(0)+"k":v.toFixed(0)} width={48}/>
+  <Tooltip contentStyle={{background:"var(--c0d1225)",border:"1px solid var(--c1e2844)",borderRadius:8,fontSize:11}} formatter={(v,n)=>[mode==="dd"?v.toFixed(1)+"%":f(v),n]}/>
   {datasets.map(ds=><Line key={ds.name} type="monotone" dataKey={ds.name} stroke={ds.color} dot={false} strokeWidth={2}/>)}
   </LineChart>
   </ResponsiveContainer>);
 };
 
+
+function TaxInput({asset,onSet}){
+  const cur=String(taxOf(asset)).replace(".",",");const [v,setV]=useState(cur);useEffect(()=>setV(cur),[cur]);
+  return <label title={asset.n} style={{display:"flex",alignItems:"center",gap:4,fontSize:10,color:"var(--c9aa1bd)",maxWidth:220}}>
+  <span style={{width:5,height:5,borderRadius:"50%",background:asset.cl,flexShrink:0}}/><span style={{overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{asset.n}</span>
+  <input inputMode="decimal" aria-label={"Steuersatz "+asset.n} value={v} onChange={e=>setV(e.target.value)} onKeyDown={e=>{if(e.key==="Enter")e.currentTarget.blur();}} onBlur={()=>{const n=parseFloat(v.replace(",","."));if(isNaN(n)||n<0||n>60){setV(cur);return;}if(String(n).replace(".",",")!==cur)onSet(n);}} style={{width:50,background:"var(--c080c1a)",border:"1px solid var(--c1a2240)",borderRadius:5,padding:"2px 5px",color:"var(--ce0e4f0)",fontSize:10,fontFamily:"monospace",outline:"none",textAlign:"right"}}/>%</label>;
+}
+
+function TagRow({name,count,onRename}){
+  const [v,setV]=useState(name);useEffect(()=>setV(name),[name]);
+  return <div style={{display:"flex",alignItems:"center",gap:6}}>
+  <input value={v} onChange={e=>setV(e.target.value)} onKeyDown={e=>{if(e.key==="Enter")e.currentTarget.blur();if(e.key==="Escape"){setV(name);}}} onBlur={()=>{if(v.trim()&&v!==name)onRename(v);else setV(name);}} style={{flex:1,minWidth:0,background:"var(--c080c1a)",border:"1px solid var(--c1a2240)",borderRadius:5,padding:"3px 7px",color:"var(--ce0e4f0)",fontSize:11,outline:"none"}}/>
+  <span style={{fontSize:9,color:"var(--c4a5270)",width:44,textAlign:"right"}}>{count} {count===1?"Asset":"Assets"}</span></div>;
+}
 
 export default function App(){
   const [pfs,setPfs]=useState([
@@ -294,7 +332,8 @@ export default function App(){
       {ticker:"XDEV.DE",weight:16,leverage:1},{ticker:"EUNM.DE",weight:16,leverage:1}],rule:null},
     {id:"p2",name:"ACWI Benchmark",color:"#ef4444",allocs:[
       {ticker:"IUSQ.DE",weight:100,leverage:1}],rule:null}]);
-  const [pr,setPr]=useState({sY:1998,eY:2025,init:10000,mo:200,reb:"annual"});
+  const PR0={sY:1998,eY:2025,init:10000,mo:200,reb:"annual",tax:true,fb:1000};
+  const [pr,setPr]=useState(PR0);
   const [act,setAct]=useState("p1");
   const [cm,setCm]=useState("value");
   const [sq,setSq]=useState("");
@@ -313,7 +352,11 @@ export default function App(){
   // Eigene Assets: auf dem Server gespeichert (gleich auf allen Geräten), lokal als Zwischenspeicher
   const [custom,setCustom]=useState(()=>{try{const l=JSON.parse(localStorage.getItem(CUSTOM_KEY)||"[]");setCustomAssets(l);return l;}catch(e){return[];}});
   const [showAdd,setShowAdd]=useState(false);
-  const emptyForm={t:"",n:"",c:"",r:"",v:"",since:"",cl:ASSET_COLORS[0],edit:null,base:false,h:null,hInfo:""};
+  const [tagEdit,setTagEdit]=useState(false);
+  const [renaming,setRenaming]=useState(null);
+  const [theme,setTheme]=useState(()=>{try{return localStorage.getItem("bt-theme")||"dark";}catch(e){return"dark";}});
+  useEffect(()=>{document.documentElement.dataset.theme=theme;try{localStorage.setItem("bt-theme",theme);}catch(e){}},[theme]);
+  const emptyForm={t:"",n:"",c:"",r:"",v:"",since:"",cl:ASSET_COLORS[0],edit:null,base:false,h:null,hInfo:"",g:"",tax:""};
   const [form,setForm]=useState(emptyForm);
   const [formErr,setFormErr]=useState("");
   const [syncMsg,setSyncMsg]=useState("");
@@ -327,18 +370,24 @@ export default function App(){
     if(isNaN(r)||r<-50||r>200)return setFormErr("Rendite p.a. bitte in % zwischen -50 und 200.");
     if(isNaN(v)||v<0||v>300)return setFormErr("Volatilität bitte in % zwischen 0 und 300.");
     if(since!==null&&(isNaN(since)||since<1900||since>2100))return setFormErr("Verfügbar ab: Jahr zwischen 1900 und 2100.");
+    const tax=String(form.tax??"").trim()===""?null:parseFloat(String(form.tax).replace(",","."));
+    if(tax!==null&&(isNaN(tax)||tax<0||tax>60))return setFormErr("Steuersatz bitte in % zwischen 0 und 60.");
+    const g=String(form.g||"").trim().slice(0,30);
     if(form.edit!==t&&A.some(a=>a.t===t))return setFormErr("Diesen Ticker gibt es schon.");
-    const asset={t,n:n.slice(0,80),c:c.slice(0,30),r:r/100,v:v/100,cl:form.cl,custom:true,...(since?{since}:{}),...(form.h?{h:form.h}:{})};
+    const asset={t,n:n.slice(0,80),c:c.slice(0,30),r:r/100,v:v/100,cl:form.cl,custom:true,...(since?{since}:{}),...(g?{g}:{}),...(tax!==null?{tax}:{}),...(form.h?{h:form.h}:{})};
     const list=form.edit&&custom.some(a=>a.t===form.edit)?custom.map(a=>a.t===form.edit?asset:a):[...custom,asset];
     if(form.edit&&form.edit!==t)setPfs(ps=>ps.map(p=>({...p,allocs:p.allocs.map(a=>a.ticker===form.edit?{...a,ticker:t}:a)})));
     storeCustom(list);setForm({...emptyForm,cl:ASSET_COLORS[list.length%ASSET_COLORS.length]});setFormErr("");setShowAdd(false);
   };
-  const editAsset=a=>{const ks=a.h?Object.keys(a.h).sort():[];setForm({t:a.t,n:a.n,c:a.c,r:+(a.r*100).toFixed(2),v:+(a.v*100).toFixed(2),since:a.since||"",cl:a.cl,edit:a.t,base:BASE_T.has(a.t),h:a.h||null,hInfo:ks.length?`Echte Kurse: ${ks.length} Monate (${ks[0]} bis ${ks[ks.length-1]})`:""});setFormErr("");setShowAdd(true);};
+  const editAsset=a=>{const ks=a.h?Object.keys(a.h).sort():[];setForm({t:a.t,n:a.n,c:a.c,r:+(a.r*100).toFixed(2),v:+(a.v*100).toFixed(2),since:a.since||"",cl:a.cl,edit:a.t,base:BASE_T.has(a.t),g:a.g||"",tax:a.tax!=null?String(a.tax).replace(".",","):"",h:a.h||null,hInfo:ks.length?`Echte Kurse: ${ks.length} Monate (${ks[0]} bis ${ks[ks.length-1]})`:""});setFormErr("");setShowAdd(true);};
   const onCsv=async e=>{const f=e.target.files?.[0];e.target.value="";if(!f)return;
     try{const p=parsePriceCsv(await f.text());
       setForm(fm=>({...fm,h:p.h,r:+(p.cagr*100).toFixed(2),v:+(p.vol*100).toFixed(2),since:fm.since||+p.first.slice(0,4),
         hInfo:`Echte Kurse: ${p.months} Monate (${p.first} bis ${p.last}), Spalte „${p.col}“, ${(p.cagr*100).toFixed(1)} % p.a., Vol. ${(p.vol*100).toFixed(1)} %`}));setFormErr("");}
     catch(x){setFormErr("CSV nicht lesbar: "+x.message);}};
+  // Felder (z. B. Tag, Steuersatz) an mehreren Assets ändern; eingebaute bekommen dafür einen Eintrag mit gleichem Ticker
+  const patchAssets=(ts,patch)=>{const list=[...custom];ts.forEach(t=>{const i=list.findIndex(a=>a.t===t);
+    if(i>=0)list[i]={...list[i],...patch};else{const b=BASE_A.find(a=>a.t===t);if(b)list.push({...b,...patch,custom:true});}});storeCustom(list);};
   const resetAsset=t=>storeCustom(custom.filter(a=>a.t!==t));
   const removeAsset=t=>{storeCustom(custom.filter(a=>a.t!==t));setPfs(ps=>ps.map(p=>({...p,allocs:p.allocs.filter(a=>a.ticker!==t)})));};
 
@@ -346,7 +395,7 @@ export default function App(){
   useState(()=>{(async()=>{try{const r=await window.storage?.list("bt:");if(r?.keys)setSavedList(r.keys.map(k=>({key:k,name:k.replace("bt:","")})));}catch(e){}})();});
 
   const savePf=async()=>{if(!saveName.trim())return;try{await window.storage?.set("bt:"+saveName,JSON.stringify({pfs,pr,act}));setSaveMsg("✓ Gespeichert!");setSaveName("");const r=await window.storage?.list("bt:");if(r?.keys)setSavedList(r.keys.map(k=>({key:k,name:k.replace("bt:","")})));setTimeout(()=>setSaveMsg(""),2000);}catch(e){setSaveMsg("Fehler!");}};
-  const loadPf=async(key)=>{try{const r=await window.storage?.get(key);if(r?.value){const d=JSON.parse(r.value);setPfs(d.pfs);setPr(d.pr);setAct(d.act||d.pfs[0]?.id);setSaveMsg("✓ Geladen!");setTimeout(()=>setSaveMsg(""),2000);}}catch(e){}};
+  const loadPf=async(key)=>{try{const r=await window.storage?.get(key);if(r?.value){const d=JSON.parse(r.value);setPfs(d.pfs);setPr({...PR0,...d.pr});setAct(d.act||d.pfs[0]?.id);setSaveMsg("✓ Geladen!");setTimeout(()=>setSaveMsg(""),2000);}}catch(e){}};
   const delPf=async(key)=>{try{await window.storage?.delete(key);setSavedList(s=>s.filter(x=>x.key!==key));}catch(e){}};
 
   const runOpt=()=>{
@@ -365,7 +414,7 @@ export default function App(){
     pfs.forEach(p=>p.allocs.forEach(a=>{if(!c[a.ticker]){const x=getA(a.ticker);if(x)c[a.ticker]=genR(x,m,pr.sY);}}));return c;},[pfs,pr.sY,pr.eY,custom]);
 
   const results=useMemo(()=>pfs.map(p=>{
-    const r=sim(p.allocs,pr.sY,pr.eY,pr.init,pr.mo,cache,pr.reb,p.rule);
+    const r=sim(p.allocs,pr.sY,pr.eY,pr.init,pr.mo,cache,pr.reb,p.rule,{on:pr.tax,fb:pr.fb});
     return{id:p.id,name:p.name,color:p.color,...r};}),[pfs,pr,cache]);
 
   const ar=results.find(r=>r.id===act);
@@ -378,108 +427,120 @@ export default function App(){
   const setOptMax=(t,v)=>up(p=>({...p,allocs:p.allocs.map(a=>a.ticker===t?{...a,optMax:Math.max(0,Math.min(100,v))}:a)}));
   const setR=rule=>up(p=>({...p,rule}));
 
-  const filtered=A.filter(a=>{const q=sq.toLowerCase();return(!q||a.n.toLowerCase().includes(q)||a.t.toLowerCase().includes(q))&&(cf==="Alle"||a.c===cf);});
-  const S={card:{background:"#0d1225",borderRadius:10,border:"1px solid #141c38",padding:"12px 14px"},
-    lbl:{fontSize:10,color:"#5a6488",fontWeight:600,textTransform:"uppercase",letterSpacing:.5},
+  const filtered=A.filter(a=>{const q=sq.toLowerCase();return(!q||a.n.toLowerCase().includes(q)||a.t.toLowerCase().includes(q))&&(cf==="Alle"||(a.g||a.c)===cf);});
+  const S={card:{background:"var(--c0d1225)",borderRadius:10,border:"1px solid var(--c141c38)",padding:"12px 14px"},
+    lbl:{fontSize:10,color:"var(--c5a6488)",fontWeight:600,textTransform:"uppercase",letterSpacing:.5},
     btn:{padding:"6px 14px",border:"none",borderRadius:7,cursor:"pointer",fontSize:11,fontWeight:700}};
 
   if(!ar)return null;
   const m=ar.metrics;
 
   return(
-  <div style={{minHeight:"100vh",background:"#080c1a",color:"#e0e4f0",fontFamily:"system-ui,sans-serif"}}>
-  <style>{`*{box-sizing:border-box;margin:0;padding:0}::-webkit-scrollbar{width:4px;height:4px}::-webkit-scrollbar-thumb{background:#1e2844;border-radius:3px}input[type=range]{-webkit-appearance:none;height:5px;background:#141c38;border-radius:3px}input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:14px;height:14px;border-radius:50%;background:#3b82f6;border:2px solid #080c1a;cursor:pointer}@keyframes fi{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}@keyframes spin{to{transform:rotate(360deg)}}input[type=number]{-moz-appearance:textfield;appearance:textfield}input[type=number]::-webkit-inner-spin-button,input[type=number]::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}`}</style>
+  <div style={{minHeight:"100vh",background:"var(--c080c1a)",color:"var(--ce0e4f0)",fontFamily:"system-ui,sans-serif"}}>
+  <style>{`:root{--c080c1a:#080c1a;--c0a0f22:#0a0f22;--c0d1225:#0d1225;--c111830:#111830;--c141c38:#141c38;--c1a2240:#1a2240;--c1e2844:#1e2844;--c2a3050:#2a3050;--c2a3460:#2a3460;--c3a4468:#3a4468;--c4a5270:#4a5270;--c5a6488:#5a6488;--c6b7494:#6b7494;--c7a84a8:#7a84a8;--c9aa1bd:#9aa1bd;--ce0e4f0:#e0e4f0;--c4ade80:#4ade80;--cf87171:#f87171;--hdr:rgba(8,12,26,.9);color-scheme:dark}html[data-theme=light]{--c080c1a:#f3f5fa;--c0a0f22:#eceff6;--c0d1225:#ffffff;--c111830:#e2e6ef;--c141c38:#d9dee9;--c1a2240:#d3d9e5;--c1e2844:#c9d0de;--c2a3050:#9aa2b6;--c2a3460:#a9b2c6;--c3a4468:#7d869d;--c4a5270:#646d86;--c5a6488:#556079;--c6b7494:#4b546d;--c7a84a8:#465069;--c9aa1bd:#333b50;--ce0e4f0:#111827;--c4ade80:#15803d;--cf87171:#dc2626;--hdr:rgba(243,245,250,.92);color-scheme:light}body{background:var(--c080c1a)}*{box-sizing:border-box;margin:0;padding:0}::-webkit-scrollbar{width:4px;height:4px}::-webkit-scrollbar-thumb{background:var(--c1e2844);border-radius:3px}input[type=range]{-webkit-appearance:none;height:5px;background:var(--c141c38);border-radius:3px}input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:14px;height:14px;border-radius:50%;background:#3b82f6;border:2px solid var(--c080c1a);cursor:pointer}@keyframes fi{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}@keyframes spin{to{transform:rotate(360deg)}}input[type=number]{-moz-appearance:textfield;appearance:textfield}input[type=number]::-webkit-inner-spin-button,input[type=number]::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}`}</style>
 
-  <header style={{padding:"12px 20px",borderBottom:"1px solid #111830",display:"flex",alignItems:"center",justifyContent:"space-between",background:"rgba(8,12,26,.9)",position:"sticky",top:0,zIndex:50}}>
+  <header style={{padding:"12px 20px",borderBottom:"1px solid var(--c111830)",display:"flex",alignItems:"center",justifyContent:"space-between",background:"var(--hdr)",position:"sticky",top:0,zIndex:50}}>
   <div style={{display:"flex",alignItems:"center",gap:8}}>
   <div style={{width:28,height:28,borderRadius:7,background:"linear-gradient(135deg,#3b82f6,#06b6d4)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:13,fontWeight:900,color:"#fff"}}>B</div>
   <span style={{fontWeight:900,fontSize:17}}>Back<span style={{color:"#3b82f6"}}>Test</span><span style={{color:"#06b6d4"}}>Pro</span></span></div>
-  <span style={{fontSize:10,color:"#3a4468"}}>Simulierte Daten · Keine Anlageberatung</span>
+  <span style={{fontSize:10,color:"var(--c3a4468)"}}>Simulierte Daten · Keine Anlageberatung</span>
   <div style={{display:"flex",gap:6,alignItems:"center"}}>
   {saveMsg&&<span style={{color:"#22c55e",fontWeight:700,fontSize:11}}>{saveMsg}</span>}
-  <button onClick={()=>setShowSave(s=>!s)} style={{padding:"4px 10px",background:showSave?"#3b82f620":"#0d1225",border:"1px solid #1e2844",borderRadius:6,cursor:"pointer",color:showSave?"#3b82f6":"#6b7494",fontSize:11,fontWeight:600}}>💾 Speichern/Laden</button>
+  <button onClick={()=>setTheme(t=>t==="light"?"dark":"light")} title={theme==="light"?"Dunkle Ansicht":"Helle Ansicht"} aria-label="Ansicht wechseln" style={{padding:"4px 10px",background:"var(--c0d1225)",border:"1px solid var(--c1e2844)",borderRadius:6,cursor:"pointer",color:"var(--c6b7494)",fontSize:11,fontWeight:600}}>{theme==="light"?"🌙 Dunkel":"☀️ Hell"}</button>
+  <button onClick={()=>setShowSave(s=>!s)} style={{padding:"4px 10px",background:showSave?"#3b82f620":"var(--c0d1225)",border:"1px solid var(--c1e2844)",borderRadius:6,cursor:"pointer",color:showSave?"#3b82f6":"var(--c6b7494)",fontSize:11,fontWeight:600}}>💾 Speichern/Laden</button>
   </div>
   </header>
 
-  {showSave&&<div style={{padding:"12px 20px",background:"#0a0f22",borderBottom:"1px solid #111830",display:"flex",gap:16,flexWrap:"wrap"}}>
+  {showSave&&<div style={{padding:"12px 20px",background:"var(--c0a0f22)",borderBottom:"1px solid var(--c111830)",display:"flex",gap:16,flexWrap:"wrap"}}>
   <div style={{flex:"1 1 240px"}}>
-  <div style={{fontSize:11,color:"#9aa1bd",fontWeight:700,marginBottom:6}}>Speichern</div>
+  <div style={{fontSize:11,color:"var(--c9aa1bd)",fontWeight:700,marginBottom:6}}>Speichern</div>
   <div style={{display:"flex",gap:6}}>
-  <input value={saveName} onChange={e=>setSaveName(e.target.value)} placeholder="Name..." onKeyDown={e=>e.key==="Enter"&&savePf()} style={{flex:1,background:"#080c1a",border:"1px solid #1a2240",borderRadius:7,padding:"6px 10px",color:"#e0e4f0",fontSize:12,outline:"none"}}/>
+  <input value={saveName} onChange={e=>setSaveName(e.target.value)} placeholder="Name..." onKeyDown={e=>e.key==="Enter"&&savePf()} style={{flex:1,background:"var(--c080c1a)",border:"1px solid var(--c1a2240)",borderRadius:7,padding:"6px 10px",color:"var(--ce0e4f0)",fontSize:12,outline:"none"}}/>
   <button onClick={savePf} style={{padding:"6px 14px",background:"#3b82f6",color:"#fff",border:"none",borderRadius:7,cursor:"pointer",fontWeight:700,fontSize:11}}>Speichern</button>
   </div></div>
   <div style={{flex:"2 1 320px"}}>
-  <div style={{fontSize:11,color:"#9aa1bd",fontWeight:700,marginBottom:6}}>Gespeichert ({savedList.length})</div>
+  <div style={{fontSize:11,color:"var(--c9aa1bd)",fontWeight:700,marginBottom:6}}>Gespeichert ({savedList.length})</div>
   {savedList.length>0?<div style={{maxHeight:120,overflowY:"auto",display:"flex",flexDirection:"column",gap:3}}>
-  {savedList.map(s=><div key={s.key} style={{display:"flex",alignItems:"center",gap:6,padding:"5px 8px",background:"#0d1225",borderRadius:6,border:"1px solid #141c38"}}>
-  <span style={{flex:1,fontSize:12,fontWeight:700,color:"#e0e4f0"}}>{s.name}</span>
+  {savedList.map(s=><div key={s.key} style={{display:"flex",alignItems:"center",gap:6,padding:"5px 8px",background:"var(--c0d1225)",borderRadius:6,border:"1px solid var(--c141c38)"}}>
+  <span style={{flex:1,fontSize:12,fontWeight:700,color:"var(--ce0e4f0)"}}>{s.name}</span>
   <button onClick={()=>loadPf(s.key)} style={{padding:"3px 10px",background:"#22c55e20",color:"#22c55e",border:"1px solid #22c55e33",borderRadius:5,cursor:"pointer",fontSize:10,fontWeight:700}}>Laden</button>
-  <button onClick={()=>delPf(s.key)} style={{background:"transparent",border:"none",color:"#4a5270",cursor:"pointer",fontSize:13}}>×</button>
-  </div>)}</div>:<div style={{fontSize:12,color:"#3a4468"}}>Noch keine gespeichert.</div>}
+  <button onClick={()=>delPf(s.key)} style={{background:"transparent",border:"none",color:"var(--c4a5270)",cursor:"pointer",fontSize:13}}>×</button>
+  </div>)}</div>:<div style={{fontSize:12,color:"var(--c3a4468)"}}>Noch keine gespeichert.</div>}
   </div></div>}
 
   <div style={{display:"flex",minHeight:"calc(100vh - 52px)"}}>
   {/* SIDEBAR */}
-  <div style={{width:310,flexShrink:0,borderRight:"1px solid #111830",background:"#0a0f22",overflowY:"auto",padding:14}}>
-  <input value={sq} onChange={e=>setSq(e.target.value)} placeholder="Asset suchen..." style={{width:"100%",background:"#080c1a",border:"1px solid #1a2240",borderRadius:8,padding:"7px 10px",color:"#e0e4f0",fontSize:12,outline:"none",marginBottom:8}}/>
-  <button onClick={()=>{if(showAdd){setShowAdd(false);}else{setForm({...emptyForm,cl:ASSET_COLORS[custom.length%ASSET_COLORS.length]});setFormErr("");setShowAdd(true);}}} style={{...S.btn,width:"100%",marginBottom:8,background:showAdd?"#141c38":"#3b82f615",color:"#3b82f6",border:"1px dashed #3b82f655"}}>{showAdd?"Schließen":"+ Eigenes Asset"}</button>
+  <div style={{width:310,flexShrink:0,borderRight:"1px solid var(--c111830)",background:"var(--c0a0f22)",overflowY:"auto",padding:14}}>
+  <input value={sq} onChange={e=>setSq(e.target.value)} placeholder="Asset suchen..." style={{width:"100%",background:"var(--c080c1a)",border:"1px solid var(--c1a2240)",borderRadius:8,padding:"7px 10px",color:"var(--ce0e4f0)",fontSize:12,outline:"none",marginBottom:8}}/>
+  <button onClick={()=>{if(showAdd){setShowAdd(false);}else{setForm({...emptyForm,cl:ASSET_COLORS[custom.length%ASSET_COLORS.length]});setFormErr("");setShowAdd(true);}}} style={{...S.btn,width:"100%",marginBottom:8,background:showAdd?"var(--c141c38)":"#3b82f615",color:"#3b82f6",border:"1px dashed #3b82f655"}}>{showAdd?"Schließen":"+ Eigenes Asset"}</button>
   {showAdd&&<div style={{...S.card,marginBottom:10,display:"grid",gap:6,minWidth:0}}>
   <div style={{...S.lbl}}>{form.base?"Eingebautes Asset anpassen":form.edit?"Asset bearbeiten":"Neues Asset"}</div>
-  {form.base&&<div style={{fontSize:9,color:"#4a5270",lineHeight:1.4}}>Deine Änderungen ersetzen die Standardwerte. Mit ↺ in der Liste stellst du das Original wieder her.</div>}
-  {[["t","Ticker","z. B. EXSA.DE"],["n","Name","z. B. iShares STOXX Europe 600"]].map(([k,l,ph])=><label key={k} style={{display:"grid",gap:2,fontSize:10,color:"#7a84a8",minWidth:0}}>{l}<input value={form[k]} placeholder={ph} disabled={k==="t"&&form.base} onChange={e=>setForm(f=>({...f,[k]:e.target.value}))} style={{width:"100%",minWidth:0,background:"#080c1a",border:"1px solid #1a2240",borderRadius:6,padding:"5px 8px",color:"#e0e4f0",fontSize:12,outline:"none"}}/></label>)}
-  <label style={{display:"grid",gap:2,fontSize:10,color:"#7a84a8",minWidth:0}}>Kategorie<input list="bt-cats" value={form.c} placeholder="z. B. Europa (bestimmt das Krisenverhalten)" onChange={e=>setForm(f=>({...f,c:e.target.value}))} style={{width:"100%",minWidth:0,background:"#080c1a",border:"1px solid #1a2240",borderRadius:6,padding:"5px 8px",color:"#e0e4f0",fontSize:12,outline:"none"}}/></label>
+  {form.base&&<div style={{fontSize:9,color:"var(--c4a5270)",lineHeight:1.4}}>Deine Änderungen ersetzen die Standardwerte. Mit ↺ in der Liste stellst du das Original wieder her.</div>}
+  {[["t","Ticker","z. B. EXSA.DE"],["n","Name","z. B. iShares STOXX Europe 600"]].map(([k,l,ph])=><label key={k} style={{display:"grid",gap:2,fontSize:10,color:"var(--c7a84a8)",minWidth:0}}>{l}<input value={form[k]} placeholder={ph} disabled={k==="t"&&form.base} onChange={e=>setForm(f=>({...f,[k]:e.target.value}))} style={{width:"100%",minWidth:0,background:"var(--c080c1a)",border:"1px solid var(--c1a2240)",borderRadius:6,padding:"5px 8px",color:"var(--ce0e4f0)",fontSize:12,outline:"none"}}/></label>)}
+  <label style={{display:"grid",gap:2,fontSize:10,color:"var(--c7a84a8)",minWidth:0}}>Kategorie<input list="bt-cats" value={form.c} placeholder="z. B. Europa (bestimmt das Krisenverhalten)" onChange={e=>setForm(f=>({...f,c:e.target.value}))} style={{width:"100%",minWidth:0,background:"var(--c080c1a)",border:"1px solid var(--c1a2240)",borderRadius:6,padding:"5px 8px",color:"var(--ce0e4f0)",fontSize:12,outline:"none"}}/></label>
   <datalist id="bt-cats">{cats().map(c=><option key={c} value={c}/>)}</datalist>
+  <div style={{display:"grid",gridTemplateColumns:"2fr 1fr",gap:6}}>
+  <label style={{display:"grid",gap:2,fontSize:10,color:"var(--c7a84a8)",minWidth:0}}>Tag (Filter)<input list="bt-tags" value={form.g} placeholder={form.c||"wie Kategorie"} onChange={e=>setForm(f=>({...f,g:e.target.value}))} style={{width:"100%",minWidth:0,background:"var(--c080c1a)",border:"1px solid var(--c1a2240)",borderRadius:6,padding:"5px 8px",color:"var(--ce0e4f0)",fontSize:12,outline:"none"}}/></label>
+  <label style={{display:"grid",gap:2,fontSize:10,color:"var(--c7a84a8)",minWidth:0}}>Steuer %<input inputMode="decimal" value={form.tax} placeholder={String(taxOf({n:form.n,c:form.c})).replace(".",",")} onChange={e=>setForm(f=>({...f,tax:e.target.value}))} style={{width:"100%",minWidth:0,background:"var(--c080c1a)",border:"1px solid var(--c1a2240)",borderRadius:6,padding:"5px 8px",color:"var(--ce0e4f0)",fontSize:12,outline:"none",fontFamily:"monospace"}}/></label>
+  </div>
+  <datalist id="bt-tags">{tags().map(c=><option key={c} value={c}/>)}</datalist>
   <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:6}}>
-  {[["r","Rendite % p.a.","8"],["v","Volatilität %","15"],["since","Verfügbar ab","2010"]].map(([k,l,ph])=><label key={k} style={{display:"grid",gap:2,fontSize:10,color:"#7a84a8",minWidth:0}}>{l}<input inputMode="decimal" value={form[k]} placeholder={ph} onChange={e=>setForm(f=>({...f,[k]:e.target.value}))} style={{width:"100%",minWidth:0,background:"#080c1a",border:"1px solid #1a2240",borderRadius:6,padding:"5px 8px",color:"#e0e4f0",fontSize:12,outline:"none",fontFamily:"monospace"}}/></label>)}
+  {[["r","Rendite % p.a.","8"],["v","Volatilität %","15"],["since","Verfügbar ab","2010"]].map(([k,l,ph])=><label key={k} style={{display:"grid",gap:2,fontSize:10,color:"var(--c7a84a8)",minWidth:0}}>{l}<input inputMode="decimal" value={form[k]} placeholder={ph} onChange={e=>setForm(f=>({...f,[k]:e.target.value}))} style={{width:"100%",minWidth:0,background:"var(--c080c1a)",border:"1px solid var(--c1a2240)",borderRadius:6,padding:"5px 8px",color:"var(--ce0e4f0)",fontSize:12,outline:"none",fontFamily:"monospace"}}/></label>)}
   </div>
   <div style={{display:"grid",gap:4}}>
-  <label style={{...S.btn,display:"block",textAlign:"center",background:"#141c38",color:"#9aa1bd",border:"1px solid #1a2240",fontWeight:600}}>Kurse hochladen (CSV)<input type="file" accept=".csv,.txt,text/csv" onChange={onCsv} style={{display:"none"}}/></label>
-  {form.hInfo?<div style={{fontSize:10,color:"#22c55e",lineHeight:1.4}}>{form.hInfo} <button onClick={()=>setForm(f=>({...f,h:null,hInfo:""}))} style={{background:"transparent",border:"none",color:"#4a5270",cursor:"pointer",fontSize:10,textDecoration:"underline"}}>entfernen</button></div>
-  :<div style={{fontSize:9,color:"#4a5270",lineHeight:1.4}}>Optional: je Zeile Datum und Kurs, täglich oder monatlich (z. B. Export von Yahoo Finance, Investing.com, onvista oder Indexdaten von MSCI). Rendite, Volatilität und „Verfügbar ab“ werden daraus berechnet.</div>}
+  <label style={{...S.btn,display:"block",textAlign:"center",background:"var(--c141c38)",color:"var(--c9aa1bd)",border:"1px solid var(--c1a2240)",fontWeight:600}}>Kurse hochladen (CSV)<input type="file" accept=".csv,.txt,text/csv" onChange={onCsv} style={{display:"none"}}/></label>
+  {form.hInfo?<div style={{fontSize:10,color:"#22c55e",lineHeight:1.4}}>{form.hInfo} <button onClick={()=>setForm(f=>({...f,h:null,hInfo:""}))} style={{background:"transparent",border:"none",color:"var(--c4a5270)",cursor:"pointer",fontSize:10,textDecoration:"underline"}}>entfernen</button></div>
+  :<div style={{fontSize:9,color:"var(--c4a5270)",lineHeight:1.4}}>Optional: je Zeile Datum und Kurs, täglich oder monatlich (z. B. Export von Yahoo Finance, Investing.com, onvista oder Indexdaten von MSCI). Rendite, Volatilität und „Verfügbar ab“ werden daraus berechnet.</div>}
   </div>
-  <div style={{display:"flex",gap:5,alignItems:"center"}}>{ASSET_COLORS.map(c=><button key={c} aria-label={"Farbe "+c} onClick={()=>setForm(f=>({...f,cl:c}))} style={{width:16,height:16,borderRadius:"50%",background:c,border:form.cl===c?"2px solid #e0e4f0":"2px solid transparent",cursor:"pointer"}}/>)}</div>
+  <div style={{display:"flex",gap:5,alignItems:"center"}}>{ASSET_COLORS.map(c=><button key={c} aria-label={"Farbe "+c} onClick={()=>setForm(f=>({...f,cl:c}))} style={{width:16,height:16,borderRadius:"50%",background:c,border:form.cl===c?"2px solid var(--ce0e4f0)":"2px solid transparent",cursor:"pointer"}}/>)}</div>
   {formErr&&<div style={{fontSize:11,color:"#ef4444"}}>{formErr}</div>}
-  <div style={{fontSize:9,color:"#4a5270",lineHeight:1.4}}>{form.h?"Im Backtest gelten die echten Monatsrenditen. Vor dem ersten Kurs liefert das Asset 0 %, nach dem letzten wird mit Rendite und Volatilität weitersimuliert.":"Ohne Kurse wird der Verlauf wie bei den übrigen Assets aus Rendite und Volatilität simuliert. Vor dem Jahr unter „Verfügbar ab“ liefert das Asset 0 %."}</div>
+  <div style={{fontSize:9,color:"var(--c4a5270)",lineHeight:1.4}}>{form.h?"Im Backtest gelten die echten Monatsrenditen. Vor dem ersten Kurs liefert das Asset 0 %, nach dem letzten wird mit Rendite und Volatilität weitersimuliert.":"Ohne Kurse wird der Verlauf wie bei den übrigen Assets aus Rendite und Volatilität simuliert. Vor dem Jahr unter „Verfügbar ab“ liefert das Asset 0 %."}</div>
   <button onClick={saveAsset} style={{...S.btn,background:"#3b82f6",color:"#fff"}}>{form.edit?"Änderungen speichern":"Asset hinzufügen"}</button>
-  {custom.length>0&&<div style={{borderTop:"1px solid #141c38",paddingTop:6,display:"grid",gap:3}}>
+  {custom.length>0&&<div style={{borderTop:"1px solid var(--c141c38)",paddingTop:6,display:"grid",gap:3}}>
   <div style={{...S.lbl}}>Eigene und angepasste Assets ({custom.length})</div>
   {custom.map(a=><div key={a.t} style={{display:"flex",alignItems:"center",gap:6,fontSize:11}}>
   <span style={{width:6,height:6,borderRadius:"50%",background:a.cl,flexShrink:0}}/>
-  <span style={{flex:1,color:"#9aa1bd",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{a.n} <span style={{color:"#4a5270"}}>{(a.r*100).toFixed(1)}% / {(a.v*100).toFixed(1)}%{a.h?" · echte Kurse":""}</span></span>
+  <span style={{flex:1,color:"var(--c9aa1bd)",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{a.n} <span style={{color:"var(--c4a5270)"}}>{(a.r*100).toFixed(1)}% / {(a.v*100).toFixed(1)}%{a.h?" · echte Kurse":""}</span></span>
   <button onClick={()=>editAsset(a)} aria-label="Bearbeiten" title="Bearbeiten" style={{background:"transparent",border:"none",color:"#3b82f6",cursor:"pointer",fontSize:12}}>✎</button>
   {isOverride(a)?<button onClick={()=>resetAsset(a.t)} aria-label="Original wiederherstellen" title="Original wiederherstellen" style={{background:"transparent",border:"none",color:"#f59e0b",cursor:"pointer",fontSize:12}}>↺</button>
-  :<button onClick={()=>removeAsset(a.t)} aria-label="Löschen" style={{background:"transparent",border:"none",color:"#4a5270",cursor:"pointer",fontSize:13}}>×</button>}
+  :<button onClick={()=>removeAsset(a.t)} aria-label="Löschen" style={{background:"transparent",border:"none",color:"var(--c4a5270)",cursor:"pointer",fontSize:13}}>×</button>}
   </div>)}</div>}
   {syncMsg&&<div style={{fontSize:10,color:"#f59e0b"}}>{syncMsg}</div>}
   </div>}
-  <div style={{display:"flex",gap:3,flexWrap:"wrap",marginBottom:10}}>
-  {["Alle",...cats()].map(c=><button key={c} onClick={()=>setCf(c)} style={{...S.btn,padding:"2px 7px",fontSize:9,background:cf===c?"#3b82f620":"transparent",color:cf===c?"#3b82f6":"#4a5270",border:cf===c?"1px solid #3b82f644":"1px solid transparent"}}>{c}</button>)}</div>
+  {tagEdit?<div style={{...S.card,padding:8,marginBottom:10,display:"grid",gap:4}}>
+  <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}><span style={S.lbl}>Tags umbenennen</span><button onClick={()=>setTagEdit(false)} style={{...S.btn,padding:"2px 8px",fontSize:9,background:"#3b82f6",color:"#fff"}}>Fertig</button></div>
+  <div style={{fontSize:9,color:"var(--c4a5270)",lineHeight:1.4}}>Neuen Namen eingeben und Enter drücken. Gleicher Name wie ein anderer Tag führt beide zusammen. Den Tag eines einzelnen Assets änderst du über ✎. Die Kategorie (Krisenverhalten in der Simulation) bleibt unverändert.</div>
+  {tags().map(c=><TagRow key={c} name={c} count={A.filter(a=>(a.g||a.c)===c).length} onRename={nn=>{const n2=nn.trim().slice(0,30);if(!n2||n2===c)return;patchAssets(A.filter(a=>(a.g||a.c)===c).map(a=>a.t),{g:n2});if(cf===c)setCf(n2);}}/>)}
+  </div>
+  :<div style={{display:"flex",gap:3,flexWrap:"wrap",marginBottom:10}}>
+  {["Alle",...tags()].map(c=><button key={c} onClick={()=>setCf(c)} style={{...S.btn,padding:"2px 7px",fontSize:9,background:cf===c?"#3b82f620":"transparent",color:cf===c?"#3b82f6":"var(--c4a5270)",border:cf===c?"1px solid #3b82f644":"1px solid transparent"}}>{c}</button>)}
+  <button onClick={()=>setTagEdit(true)} title="Tags bearbeiten" style={{...S.btn,padding:"2px 7px",fontSize:9,background:"transparent",color:"#3b82f6",border:"1px dashed #3b82f644"}}>✎ Tags</button></div>}
   <div style={{maxHeight:170,overflowY:"auto",marginBottom:12}}>
   {filtered.slice(0,25).map(a=>{const added=pf?.allocs.find(x=>x.ticker===a.t);return(
   <div key={a.t} onClick={()=>!added&&addA(a.t)} style={{display:"flex",alignItems:"center",gap:7,padding:"4px 8px",borderRadius:6,cursor:added?"default":"pointer",opacity:added?.4:1}}>
   <span style={{width:5,height:5,borderRadius:"50%",background:a.cl,flexShrink:0}}/>
-  <span style={{flex:1,fontSize:11,color:"#9aa1bd",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{a.n}</span>
-  <span style={{fontSize:8,color:"#3a4468"}}>{a.c}{startOf(a)?` · ab ${startOf(a)}`:""}</span>
-  <button onClick={e=>{e.stopPropagation();editAsset(a);}} title="Bearbeiten" aria-label="Bearbeiten" style={{background:"transparent",border:"none",color:a.custom?"#3b82f6":"#2a3460",cursor:"pointer",fontSize:11,padding:"0 2px"}}>✎</button>
+  <span style={{flex:1,fontSize:11,color:"var(--c9aa1bd)",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{a.n}</span>
+  <span style={{fontSize:8,color:"var(--c3a4468)"}}>{a.g||a.c}{startOf(a)?` · ab ${startOf(a)}`:""}</span>
+  <button onClick={e=>{e.stopPropagation();editAsset(a);}} title="Bearbeiten" aria-label="Bearbeiten" style={{background:"transparent",border:"none",color:a.custom?"#3b82f6":"var(--c2a3460)",cursor:"pointer",fontSize:11,padding:"0 2px"}}>✎</button>
   {isOverride(a)?<button onClick={e=>{e.stopPropagation();if(window.confirm(`Originalwerte für „${a.n}“ wiederherstellen?`))resetAsset(a.t);}} title="Original wiederherstellen" aria-label="Original wiederherstellen" style={{background:"transparent",border:"none",color:"#f59e0b",cursor:"pointer",fontSize:12,padding:"0 2px"}}>↺</button>
-  :a.custom&&<button onClick={e=>{e.stopPropagation();if(window.confirm(`„${a.n}“ löschen? Es wird auch aus allen Portfolios entfernt.`))removeAsset(a.t);}} title="Löschen" aria-label="Löschen" style={{background:"transparent",border:"none",color:"#4a5270",cursor:"pointer",fontSize:13,padding:"0 2px"}}>×</button>}
+  :a.custom&&<button onClick={e=>{e.stopPropagation();if(window.confirm(`„${a.n}“ löschen? Es wird auch aus allen Portfolios entfernt.`))removeAsset(a.t);}} title="Löschen" aria-label="Löschen" style={{background:"transparent",border:"none",color:"var(--c4a5270)",cursor:"pointer",fontSize:13,padding:"0 2px"}}>×</button>}
   </div>);})}</div>
 
   {(()=>{const sw=pf?.allocs.reduce((s,a)=>s+a.weight,0)||0;return(<>
   <div style={{...S.lbl,marginBottom:5,color:sw===100?S.lbl.color:"#f59e0b"}}>ALLOKATION ({sw}%)</div>
   {sw!==100&&pf?.allocs.length>0&&<div style={{fontSize:10,color:"#f59e0b",marginBottom:6}}>{sw<100?`${100-sw} % bleiben als Cash liegen.`:`Über 100 %: Gewichte werden anteilig auf 100 % gekürzt.`}</div>}
   </>);})()}
-  <div style={{height:7,borderRadius:4,overflow:"hidden",display:"flex",marginBottom:8,background:"#141c38"}}>
+  <div style={{height:7,borderRadius:4,overflow:"hidden",display:"flex",marginBottom:8,background:"var(--c141c38)"}}>
   {pf?.allocs.map(a=>{const x=getA(a.ticker);return x?<div key={a.ticker} style={{width:a.weight+"%",background:x.cl,transition:"width .3s"}}/>:null;})}</div>
 
   {pf?.allocs.map(a=>{const x=getA(a.ticker);if(!x)return null;const lv=a.leverage||1;return(
   <div key={a.ticker} style={{display:"flex",alignItems:"center",gap:5,marginBottom:5}}>
   <span style={{width:5,height:5,borderRadius:"50%",background:x.cl,flexShrink:0}}/>
-  <span style={{flex:1,fontSize:10,color:"#9aa1bd",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{x.n}{lv>1&&<span style={{marginLeft:3,fontSize:9,fontWeight:800,color:lv===3?"#ef4444":"#f59e0b"}}>{lv}×</span>}</span>{startOf(x)&&+startOf(x).slice(0,4)>pr.sY&&<span title="Vorher liefert das Asset 0 %" style={{fontSize:9,fontWeight:700,color:"#f59e0b",whiteSpace:"nowrap"}}>ab {startOf(x).slice(0,4)}</span>}
-  <input type="number" value={a.weight} min={0} max={100} onChange={e=>setW(a.ticker,+e.target.value)} style={{width:38,padding:"2px 4px",fontSize:11,textAlign:"right",fontFamily:"monospace",fontWeight:700,background:"#080c1a",border:"1px solid #1a2240",borderRadius:5,color:"#e0e4f0",outline:"none"}}/>
-  <span style={{fontSize:8,color:"#5a6488"}}>%</span>
-  <div style={{display:"flex",gap:1}}>{[1,2,3].map(l=><button key={l} onClick={()=>setL(a.ticker,l)} style={{...S.btn,padding:"1px 4px",fontSize:8,background:lv===l?["","#3b82f622","#f59e0b22","#ef444422"][l]:"#0d1225",color:lv===l?["","#3b82f6","#f59e0b","#ef4444"][l]:"#3a4468",border:"1px solid "+(lv===l?["","#3b82f644","#f59e0b44","#ef444444"][l]:"#141c38")}}>{l}×</button>)}</div>
-  <button onClick={()=>rmA(a.ticker)} style={{background:"transparent",border:"none",color:"#4a5270",cursor:"pointer",fontSize:13,padding:"0 3px"}}>×</button>
+  <span style={{flex:1,fontSize:10,color:"var(--c9aa1bd)",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{x.n}{lv>1&&<span style={{marginLeft:3,fontSize:9,fontWeight:800,color:lv===3?"#ef4444":"#f59e0b"}}>{lv}×</span>}</span>{startOf(x)&&+startOf(x).slice(0,4)>pr.sY&&<span title="Vorher liefert das Asset 0 %" style={{fontSize:9,fontWeight:700,color:"#f59e0b",whiteSpace:"nowrap"}}>ab {startOf(x).slice(0,4)}</span>}
+  <input type="number" value={a.weight} min={0} max={100} onChange={e=>setW(a.ticker,+e.target.value)} style={{width:38,padding:"2px 4px",fontSize:11,textAlign:"right",fontFamily:"monospace",fontWeight:700,background:"var(--c080c1a)",border:"1px solid var(--c1a2240)",borderRadius:5,color:"var(--ce0e4f0)",outline:"none"}}/>
+  <span style={{fontSize:8,color:"var(--c5a6488)"}}>%</span>
+  <div style={{display:"flex",gap:1}}>{[1,2,3].map(l=><button key={l} onClick={()=>setL(a.ticker,l)} style={{...S.btn,padding:"1px 4px",fontSize:8,background:lv===l?["","#3b82f622","#f59e0b22","#ef444422"][l]:"var(--c0d1225)",color:lv===l?["","#3b82f6","#f59e0b","#ef4444"][l]:"var(--c3a4468)",border:"1px solid "+(lv===l?["","#3b82f644","#f59e0b44","#ef444444"][l]:"var(--c141c38)")}}>{l}×</button>)}</div>
+  <button onClick={()=>rmA(a.ticker)} style={{background:"transparent",border:"none",color:"var(--c4a5270)",cursor:"pointer",fontSize:13,padding:"0 3px"}}>×</button>
   </div>);})}
 
   {/* CYCLE RULES */}
@@ -491,70 +552,70 @@ export default function App(){
     if(k==="cycle4"){r.y0=b.map(a=>({...a}));r.y1=b.map(a=>({...a}));r.y2=b.map(a=>({...a}));r.y3=b.map(a=>({...a}));}
     if(k==="quarter"){r.q1=b.map(a=>({...a}));r.q2=b.map(a=>({...a}));r.q3=b.map(a=>({...a}));r.q4=b.map(a=>({...a}));}
     if(k==="months")r.cm=[];setR(r);
-  }} style={{width:"100%",background:"#080c1a",border:"1px solid #1a2240",borderRadius:7,padding:"6px 10px",color:"#e0e4f0",fontSize:11,outline:"none",marginBottom:8}}>
+  }} style={{width:"100%",background:"var(--c080c1a)",border:"1px solid var(--c1a2240)",borderRadius:7,padding:"6px 10px",color:"var(--ce0e4f0)",fontSize:11,outline:"none",marginBottom:8}}>
   {Object.entries(RULES).map(([k,v])=><option key={k} value={k}>{v.l}</option>)}</select>
 
   {pf?.rule?.type==="months"&&<div style={{display:"flex",gap:3,flexWrap:"wrap",marginBottom:8}}>
   {["Jan","Feb","Mär","Apr","Mai","Jun","Jul","Aug","Sep","Okt","Nov","Dez"].map((m,i)=>{
-    const on=pf.rule.cm?.includes(i);return<button key={i} onClick={()=>{const c=pf.rule.cm||[];setR({...pf.rule,cm:on?c.filter(x=>x!==i):[...c,i]});}} style={{...S.btn,padding:"3px 5px",fontSize:9,background:on?"#ef444422":"#0d1225",color:on?"#ef4444":"#5a6488",border:"1px solid "+(on?"#ef444444":"#141c38")}}>{m}</button>;})}</div>}
+    const on=pf.rule.cm?.includes(i);return<button key={i} onClick={()=>{const c=pf.rule.cm||[];setR({...pf.rule,cm:on?c.filter(x=>x!==i):[...c,i]});}} style={{...S.btn,padding:"3px 5px",fontSize:9,background:on?"#ef444422":"var(--c0d1225)",color:on?"#ef4444":"var(--c5a6488)",border:"1px solid "+(on?"#ef444444":"var(--c141c38)")}}>{m}</button>;})}</div>}
 
   {pf?.rule?.type&&["oddEven","halfYear","cycle4","quarter"].includes(pf.rule.type)&&(()=>{
     const ph=pf.rule.type==="oddEven"?[{k:"alt",l:"Gerade Jahre"}]:pf.rule.type==="halfYear"?[{k:"alt",l:"H2 (Jul-Dez)"}]:
       pf.rule.type==="cycle4"?[{k:"y0",l:"Mod 0"},{k:"y1",l:"Mod 1"},{k:"y2",l:"Mod 2"},{k:"y3",l:"Mod 3"}]:
       [{k:"q1",l:"Q1"},{k:"q2",l:"Q2"},{k:"q3",l:"Q3"},{k:"q4",l:"Q4"}];
-    return ph.map(({k,l})=><div key={k} style={{marginBottom:6,background:"#080c1a",borderRadius:6,padding:"5px 7px",border:"1px solid #111830"}}>
+    return ph.map(({k,l})=><div key={k} style={{marginBottom:6,background:"var(--c080c1a)",borderRadius:6,padding:"5px 7px",border:"1px solid var(--c111830)"}}>
     <div style={{display:"flex",justifyContent:"space-between",marginBottom:3}}>
-    <span style={{fontSize:10,color:"#9aa1bd",fontWeight:700}}>{l}</span>
-    <span style={{fontSize:9,color:"#5a6488",fontFamily:"monospace"}}>{(pf.rule[k]||[]).reduce((s,a)=>s+a.weight,0)}%</span></div>
+    <span style={{fontSize:10,color:"var(--c9aa1bd)",fontWeight:700}}>{l}</span>
+    <span style={{fontSize:9,color:"var(--c5a6488)",fontFamily:"monospace"}}>{(pf.rule[k]||[]).reduce((s,a)=>s+a.weight,0)}%</span></div>
     {(pf.rule[k]||[]).map((a,idx)=>{const x=getA(a.ticker);if(!x)return null;return(
     <div key={a.ticker+idx} style={{display:"flex",alignItems:"center",gap:4,marginBottom:2}}>
     <span style={{width:4,height:4,borderRadius:"50%",background:x.cl}}/>
-    <span style={{flex:1,fontSize:9,color:"#6b7494",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{x.n.slice(0,20)}</span>
+    <span style={{flex:1,fontSize:9,color:"var(--c6b7494)",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{x.n.slice(0,20)}</span>
     <input type="number" value={a.weight} min={0} max={100} onChange={e=>{const v=+e.target.value;setPfs(ps=>ps.map(p=>{if(p.id!==act)return p;const arr=[...(p.rule[k]||[])];arr[idx]={...arr[idx],weight:Math.max(0,Math.min(100,v))};return{...p,rule:{...p.rule,[k]:arr}};}));}}
-    style={{width:36,padding:"1px 3px",fontSize:10,textAlign:"right",fontFamily:"monospace",fontWeight:700,background:"#080c1a",border:"1px solid #1a2240",borderRadius:4,color:"#e0e4f0",outline:"none"}}/>
-    <span style={{fontSize:7,color:"#5a6488"}}>%</span></div>);})}
+    style={{width:36,padding:"1px 3px",fontSize:10,textAlign:"right",fontFamily:"monospace",fontWeight:700,background:"var(--c080c1a)",border:"1px solid var(--c1a2240)",borderRadius:4,color:"var(--ce0e4f0)",outline:"none"}}/>
+    <span style={{fontSize:7,color:"var(--c5a6488)"}}>%</span></div>);})}
     </div>);})()}
 
   {/* OPTIMIZER */}
   <div style={{...S.lbl,marginTop:14,marginBottom:5}}>OPTIMIZER</div>
   <div style={{display:"flex",gap:3,marginBottom:8}}>
   {[{k:"maxReturn",l:"Max Rendite",i:"↑"},{k:"minDrawdown",l:"Min DD",i:"↓"},{k:"maxSharpe",l:"Max Sharpe",i:"⚡"}].map(({k,l,i})=>
-  <button key={k} onClick={()=>setOptMode(k)} style={{...S.btn,flex:1,padding:"5px 3px",fontSize:9,background:optMode===k?"#3b82f620":"#0d1225",color:optMode===k?"#3b82f6":"#5a6488",border:"1px solid "+(optMode===k?"#3b82f644":"#141c38")}}>{i} {l}</button>)}</div>
+  <button key={k} onClick={()=>setOptMode(k)} style={{...S.btn,flex:1,padding:"5px 3px",fontSize:9,background:optMode===k?"#3b82f620":"var(--c0d1225)",color:optMode===k?"#3b82f6":"var(--c5a6488)",border:"1px solid "+(optMode===k?"#3b82f644":"var(--c141c38)")}}>{i} {l}</button>)}</div>
   <div style={{display:"flex",alignItems:"center",gap:6,marginBottom:8}}>
-  <button onClick={()=>setOptLev(v=>!v)} style={{width:32,height:18,borderRadius:9,border:"none",cursor:"pointer",background:optLev?"#3b82f6":"#1e2844",position:"relative",transition:"background .2s",flexShrink:0}}>
+  <button onClick={()=>setOptLev(v=>!v)} style={{width:32,height:18,borderRadius:9,border:"none",cursor:"pointer",background:optLev?"#3b82f6":"var(--c1e2844)",position:"relative",transition:"background .2s",flexShrink:0}}>
   <div style={{width:14,height:14,borderRadius:"50%",background:"#fff",position:"absolute",top:2,left:optLev?16:2,transition:"left .2s"}}/></button>
-  <span style={{fontSize:10,color:optLev?"#e0e4f0":"#5a6488",fontWeight:600}}>Hebel {optLev?"(1-3×)":"(nur 1×)"}</span>
+  <span style={{fontSize:10,color:optLev?"var(--ce0e4f0)":"var(--c5a6488)",fontWeight:600}}>Hebel {optLev?"(1-3×)":"(nur 1×)"}</span>
   </div>
   {/* Per-asset constraints */}
   <div style={{marginBottom:8}}>
   <div style={{display:"flex",justifyContent:"space-between",marginBottom:4}}>
-  <span style={{fontSize:9,color:"#5a6488",fontWeight:600}}>GEWICHTSGRENZEN</span>
-  <span style={{fontSize:8,color:"#3a4468"}}>Min / Max %</span>
+  <span style={{fontSize:9,color:"var(--c5a6488)",fontWeight:600}}>GEWICHTSGRENZEN</span>
+  <span style={{fontSize:8,color:"var(--c3a4468)"}}>Min / Max %</span>
   </div>
   {pf?.allocs.map(a=>{const x=getA(a.ticker);if(!x)return null;const mn=a.optMin??0,mx=a.optMax??100;return(
   <div key={a.ticker+"c"} style={{display:"flex",alignItems:"center",gap:4,marginBottom:3}}>
   <span style={{width:4,height:4,borderRadius:"50%",background:x.cl,flexShrink:0}}/>
-  <span style={{flex:1,fontSize:9,color:"#6b7494",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{x.n.slice(0,18)}</span>
+  <span style={{flex:1,fontSize:9,color:"var(--c6b7494)",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{x.n.slice(0,18)}</span>
   <input type="number" value={mn} min={0} max={100} onChange={e=>setOptMin(a.ticker,+e.target.value)}
-  style={{width:30,padding:"1px 3px",fontSize:9,textAlign:"right",fontFamily:"monospace",fontWeight:700,background:"#080c1a",border:"1px solid #1a2240",borderRadius:3,color:mn>0?"#f59e0b":"#3a4468",outline:"none"}}/>
-  <span style={{fontSize:8,color:"#3a4468"}}>–</span>
+  style={{width:30,padding:"1px 3px",fontSize:9,textAlign:"right",fontFamily:"monospace",fontWeight:700,background:"var(--c080c1a)",border:"1px solid var(--c1a2240)",borderRadius:3,color:mn>0?"#f59e0b":"var(--c3a4468)",outline:"none"}}/>
+  <span style={{fontSize:8,color:"var(--c3a4468)"}}>–</span>
   <input type="number" value={mx} min={0} max={100} onChange={e=>setOptMax(a.ticker,+e.target.value)}
-  style={{width:30,padding:"1px 3px",fontSize:9,textAlign:"right",fontFamily:"monospace",fontWeight:700,background:"#080c1a",border:"1px solid #1a2240",borderRadius:3,color:mx<100?"#f59e0b":"#3a4468",outline:"none"}}/>
+  style={{width:30,padding:"1px 3px",fontSize:9,textAlign:"right",fontFamily:"monospace",fontWeight:700,background:"var(--c080c1a)",border:"1px solid var(--c1a2240)",borderRadius:3,color:mx<100?"#f59e0b":"var(--c3a4468)",outline:"none"}}/>
   </div>);})}
   </div>
   <button onClick={runOpt} disabled={opting||!pf||pf.allocs.length<2} style={{...S.btn,width:"100%",padding:"8px",background:"#3b82f6",color:"#fff",opacity:opting||!pf||pf.allocs.length<2?.4:1,display:"flex",alignItems:"center",justifyContent:"center",gap:6}}>
   {opting&&<span style={{display:"inline-block",width:12,height:12,border:"2px solid #fff4",borderTop:"2px solid #fff",borderRadius:"50%",animation:"spin .6s linear infinite"}}/>}
   {opting?"Berechne...":"Optimieren (6.000 Iterationen)"}</button>
-  {optRes&&<div style={{marginTop:8,background:"#080c1a",borderRadius:8,padding:"8px 10px",border:"1px solid #111830"}}>
-  <div style={{fontSize:10,color:"#5a6488",fontWeight:700,marginBottom:6}}>Optimale Gewichtung</div>
+  {optRes&&<div style={{marginTop:8,background:"var(--c080c1a)",borderRadius:8,padding:"8px 10px",border:"1px solid var(--c111830)"}}>
+  <div style={{fontSize:10,color:"var(--c5a6488)",fontWeight:700,marginBottom:6}}>Optimale Gewichtung</div>
   {optRes.assets.map((a,i)=>{const lv=optRes.leverages?.[i]||1;return(
   <div key={a.t} style={{display:"flex",alignItems:"center",gap:5,marginBottom:3}}>
   <span style={{width:5,height:5,borderRadius:"50%",background:a.cl}}/>
-  <span style={{flex:1,fontSize:10,color:"#9aa1bd",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{a.n}</span>
+  <span style={{flex:1,fontSize:10,color:"var(--c9aa1bd)",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{a.n}</span>
   {lv>1&&<span style={{fontSize:9,fontWeight:800,color:lv===3?"#ef4444":"#f59e0b"}}>{lv}×</span>}
-  <span style={{fontSize:12,fontWeight:700,fontFamily:"monospace",color:"#e0e4f0"}}>{optRes.weights[i]}%</span>
+  <span style={{fontSize:12,fontWeight:700,fontFamily:"monospace",color:"var(--ce0e4f0)"}}>{optRes.weights[i]}%</span>
   </div>);})}
-  {optRes.metrics&&<div style={{display:"flex",gap:8,marginTop:6,fontSize:10,color:"#5a6488"}}>
+  {optRes.metrics&&<div style={{display:"flex",gap:8,marginTop:6,fontSize:10,color:"var(--c5a6488)"}}>
   <span>CAGR: <span style={{color:"#06b6d4",fontWeight:700}}>{P(optRes.metrics.cagr)}</span></span>
   <span>DD: <span style={{color:"#ef4444",fontWeight:700}}>{P(optRes.metrics.maxDD)}</span></span>
   </div>}
@@ -570,76 +631,84 @@ export default function App(){
   <div key={k}><div style={{display:"flex",justifyContent:"space-between",marginBottom:3}}><span style={S.lbl}>{l}</span><span style={{fontSize:12,fontWeight:700,fontFamily:"monospace"}}>{f(pr[k])}</span></div>
   <input type="range" min={min} max={max} step={s} value={pr[k]} onChange={e=>setPr(p=>({...p,[k]:+e.target.value}))} style={{width:"100%"}}/></div>)}
   <div><div style={{...S.lbl,marginBottom:5}}>Rebalancing</div>
-  <div style={{display:"flex",gap:2}}>{Object.entries(REBAL).map(([k,{l}])=><button key={k} onClick={()=>setPr(p=>({...p,reb:k}))} style={{...S.btn,flex:1,padding:"4px 2px",fontSize:9,background:pr.reb===k?"#3b82f6":"#0d1225",color:pr.reb===k?"#fff":"#5a6488",border:"1px solid "+(pr.reb===k?"#3b82f666":"#141c38")}}>{l}</button>)}</div></div>
+  <div style={{display:"flex",gap:2}}>{Object.entries(REBAL).map(([k,{l}])=><button key={k} onClick={()=>setPr(p=>({...p,reb:k}))} style={{...S.btn,flex:1,padding:"4px 2px",fontSize:9,background:pr.reb===k?"#3b82f6":"var(--c0d1225)",color:pr.reb===k?"#fff":"var(--c5a6488)",border:"1px solid "+(pr.reb===k?"#3b82f666":"var(--c141c38)")}}>{l}</button>)}</div></div>
+  <div style={{gridColumn:"1/-1",borderTop:"1px solid var(--c141c38)",paddingTop:8,display:"flex",flexWrap:"wrap",gap:"6px 14px",alignItems:"center"}}>
+  <label style={{display:"flex",alignItems:"center",gap:6,cursor:"pointer"}}><input type="checkbox" checked={!!pr.tax} onChange={e=>setPr(p=>({...p,tax:e.target.checked}))}/><span style={S.lbl}>Steuern beim Rebalancing</span></label>
+  {pr.tax&&<><label style={{display:"flex",alignItems:"center",gap:5,fontSize:10,color:"var(--c7a84a8)"}}>Freibetrag/Jahr<input inputMode="numeric" value={pr.fb} onChange={e=>setPr(p=>({...p,fb:Math.max(0,parseInt(e.target.value.replace(/\D/g,""),10)||0)}))} style={{width:62,background:"var(--c080c1a)",border:"1px solid var(--c1a2240)",borderRadius:5,padding:"2px 6px",color:"var(--ce0e4f0)",fontSize:11,fontFamily:"monospace",outline:"none"}}/>€</label>
+  {pf?.allocs.map(a=>{const x=getA(a.ticker);if(!x)return null;return <TaxInput key={a.ticker} asset={x} onSet={v=>patchAssets([x.t],{tax:v})}/>;})}
+  <span style={{fontSize:9,color:"var(--c4a5270)",flexBasis:"100%"}}>Verkaufsgewinne beim Umschichten werden mit dem Satz je Wertpapier besteuert (Standard 26,375 %, Gold und Bitcoin 0 %). Verluste kommen in einen Verlusttopf. Für Aktien-ETFs mit 30 % Teilfreistellung trägst du 18,46 % ein. Der Optimierer rechnet ohne Steuern.</span></>}
+  </div>
   </div>
 
   {/* PF TABS */}
   <div style={{display:"flex",gap:4,marginBottom:12,flexWrap:"wrap"}}>
   {pfs.map(p=><div key={p.id} style={{display:"flex"}}>
-  <button onClick={()=>setAct(p.id)} style={{...S.btn,padding:"5px 12px",fontSize:12,background:act===p.id?`${p.color}20`:"#0d1225",color:act===p.id?p.color:"#5a6488",border:`1px solid ${act===p.id?p.color+"44":"#141c38"}`,borderRadius:pfs.length>1?"7px 0 0 7px":7}}>
-  <span style={{width:5,height:5,borderRadius:"50%",background:p.color,display:"inline-block",marginRight:4}}/>{p.name}</button>
-  {pfs.length>1&&<button onClick={()=>{setPfs(ps=>ps.filter(x=>x.id!==p.id));if(act===p.id)setAct(pfs[0].id);}} style={{...S.btn,padding:"5px 7px",background:"#0d1225",color:"#4a5270",borderRadius:"0 7px 7px 0",border:"1px solid #141c38",borderLeft:"none"}}>×</button>}
+  {renaming===p.id?<input autoFocus defaultValue={p.name} aria-label="Name des Portfolios" onFocus={e=>e.target.select()} onKeyDown={e=>{if(e.key==="Enter")e.currentTarget.blur();if(e.key==="Escape")setRenaming(null);}} onBlur={e=>{const n=e.target.value.trim().slice(0,40);if(n)setPfs(ps=>ps.map(x=>x.id===p.id?{...x,name:n}:x));setRenaming(null);}}
+  style={{padding:"5px 10px",fontSize:12,fontWeight:700,width:Math.max(120,p.name.length*8+30),background:"var(--c080c1a)",color:p.color,border:`1px solid ${p.color}88`,borderRadius:pfs.length>1?"7px 0 0 7px":7,outline:"none"}}/>
+  :<button onClick={()=>act===p.id?setRenaming(p.id):setAct(p.id)} onDoubleClick={()=>setRenaming(p.id)} title={act===p.id?"Klicken zum Umbenennen":"Doppelklick zum Umbenennen"} style={{...S.btn,padding:"5px 12px",fontSize:12,background:act===p.id?`${p.color}20`:"var(--c0d1225)",color:act===p.id?p.color:"var(--c5a6488)",border:`1px solid ${act===p.id?p.color+"44":"var(--c141c38)"}`,borderRadius:pfs.length>1?"7px 0 0 7px":7}}>
+  <span style={{width:5,height:5,borderRadius:"50%",background:p.color,display:"inline-block",marginRight:4}}/>{p.name}{act===p.id&&<span style={{marginLeft:6,fontSize:10,opacity:.6}}>✎</span>}</button>}
+  {pfs.length>1&&<button onClick={()=>{setPfs(ps=>ps.filter(x=>x.id!==p.id));if(act===p.id)setAct(pfs[0].id);}} style={{...S.btn,padding:"5px 7px",background:"var(--c0d1225)",color:"var(--c4a5270)",borderRadius:"0 7px 7px 0",border:"1px solid var(--c141c38)",borderLeft:"none"}}>×</button>}
   </div>)}
-  <button onClick={()=>{const id="p"+Date.now();setPfs(ps=>[...ps,{id,name:`Portfolio ${ps.length+1}`,color:["#3b82f6","#ef4444","#22c55e","#f59e0b","#8b5cf6","#ec4899"][pfs.length%6],allocs:[],rule:null}]);setAct(id);}} style={{...S.btn,padding:"5px 10px",background:"#0d1225",color:"#3b82f6",border:"1px dashed #3b82f644"}}>+ Vergleich</button>
+  <button onClick={()=>{const id="p"+Date.now();setPfs(ps=>[...ps,{id,name:`Portfolio ${ps.length+1}`,color:["#3b82f6","#ef4444","#22c55e","#f59e0b","#8b5cf6","#ec4899"][pfs.length%6],allocs:[],rule:null}]);setAct(id);}} style={{...S.btn,padding:"5px 10px",background:"var(--c0d1225)",color:"#3b82f6",border:"1px dashed #3b82f644"}}>+ Vergleich</button>
   </div>
 
   {/* METRICS */}
   <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(120px,1fr))",gap:8,marginBottom:14}}>
-  {[{l:"Endwert",v:$(m.endVal),c:"#3b82f6"},{l:"Investiert",v:$(m.invested)},{l:"Gewinn",v:$(m.profit),c:m.profit>=0?"#22c55e":"#ef4444"},{l:"CAGR",v:P(m.cagr),c:"#06b6d4"},{l:"Volatilität",v:P(m.vol),c:"#f59e0b"},{l:"Max DD",v:P(m.maxDD),c:"#ef4444"},{l:"Sharpe",v:m.sharpe.toFixed(2),c:"#a78bfa"},{l:"Sortino",v:m.sortino.toFixed(2),c:"#8b5cf6"},{l:"Calmar",v:m.calmar.toFixed(2),c:"#f59e0b"}].map(({l,v,c})=>
-  <div key={l} style={S.card}><div style={S.lbl}>{l}</div><div style={{fontSize:16,fontWeight:800,fontFamily:"monospace",color:c||"#e0e4f0"}}>{v}</div></div>)}
+  {[{l:"Endwert",v:$(m.endVal),c:"#3b82f6"},{l:"Investiert",v:$(m.invested)},{l:"Gewinn",v:$(m.profit),c:m.profit>=0?"#22c55e":"#ef4444"},{l:"CAGR",v:P(m.cagr),c:"#06b6d4"},{l:"Volatilität",v:P(m.vol),c:"#f59e0b"},{l:"Max DD",v:P(m.maxDD),c:"#ef4444"},{l:"Sharpe",v:m.sharpe.toFixed(2),c:"#a78bfa"},{l:"Sortino",v:m.sortino.toFixed(2),c:"#8b5cf6"},{l:"Calmar",v:m.calmar.toFixed(2),c:"#f59e0b"},...(pr.tax?[{l:"Steuern Rebal.",v:$(m.taxPaid),c:"#f97316"}]:[])].map(({l,v,c})=>
+  <div key={l} style={S.card}><div style={S.lbl}>{l}</div><div style={{fontSize:16,fontWeight:800,fontFamily:"monospace",color:c||"var(--ce0e4f0)"}}>{v}</div></div>)}
   </div>
 
   {/* CONTENT TABS */}
   <div style={{display:"flex",gap:4,marginBottom:12}}>
   {[{k:"overview",l:"Übersicht"},{k:"yearly",l:"Jahresrenditen"},{k:"compare",l:"Vergleich"}].map(({k,l})=>
-  <button key={k} onClick={()=>setTab(k)} style={{...S.btn,padding:"6px 14px",fontSize:12,background:tab===k?"#3b82f620":"#0d1225",color:tab===k?"#3b82f6":"#5a6488",border:"1px solid "+(tab===k?"#3b82f644":"#141c38")}}>{l}</button>)}</div>
+  <button key={k} onClick={()=>setTab(k)} style={{...S.btn,padding:"6px 14px",fontSize:12,background:tab===k?"#3b82f620":"var(--c0d1225)",color:tab===k?"#3b82f6":"var(--c5a6488)",border:"1px solid "+(tab===k?"#3b82f644":"var(--c141c38)")}}>{l}</button>)}</div>
 
   <div style={{animation:"fi .2s ease"}}>
   {tab==="overview"&&<div>
   <div style={{display:"flex",gap:4,marginBottom:8}}>
   {[{k:"value",l:"Wertentwicklung"},{k:"dd",l:"Drawdown"}].map(({k,l})=>
-  <button key={k} onClick={()=>setCm(k)} style={{...S.btn,fontSize:10,background:cm===k?"#3b82f620":"transparent",color:cm===k?"#3b82f6":"#5a6488",border:"1px solid "+(cm===k?"#3b82f644":"transparent")}}>{l}</button>)}</div>
+  <button key={k} onClick={()=>setCm(k)} style={{...S.btn,fontSize:10,background:cm===k?"#3b82f620":"transparent",color:cm===k?"#3b82f6":"var(--c5a6488)",border:"1px solid "+(cm===k?"#3b82f644":"transparent")}}>{l}</button>)}</div>
   <div style={S.card}><Chart datasets={results.filter(r=>r.metrics.cagr!==undefined).map(r=>({name:r.name,color:r.color,hist:r.hist}))} mode={cm}/></div>
   </div>}
 
   {tab==="yearly"&&<div style={{overflowX:"auto",...S.card,padding:0}}>
   <table style={{width:"100%",borderCollapse:"collapse"}}>
   <thead><tr>{["Portfolio",...ar.yearly.map(y=>y.year)].map((h,i)=>
-  <th key={h} style={{padding:"6px 4px",textAlign:i===0?"left":"center",color:"#5a6488",fontSize:9,fontWeight:700,position:i===0?"sticky":"static",left:0,background:"#0d1225",zIndex:i===0?2:0}}>{h}</th>)}</tr></thead>
+  <th key={h} style={{padding:"6px 4px",textAlign:i===0?"left":"center",color:"var(--c5a6488)",fontSize:9,fontWeight:700,position:i===0?"sticky":"static",left:0,background:"var(--c0d1225)",zIndex:i===0?2:0}}>{h}</th>)}</tr></thead>
   <tbody><tr>
-  <td style={{padding:"6px 8px",fontWeight:700,fontSize:11,position:"sticky",left:0,background:"#0d1225",zIndex:2}}>
+  <td style={{padding:"6px 8px",fontWeight:700,fontSize:11,position:"sticky",left:0,background:"var(--c0d1225)",zIndex:2}}>
   <span style={{width:5,height:5,borderRadius:"50%",background:ar.color,display:"inline-block",marginRight:4}}/>{ar.name}</td>
   {ar.yearly.map(y=>{const p=y.return>=0;const i=Math.min(Math.abs(y.return)*2.5,1);return(
-  <td key={y.year} style={{padding:"4px 3px",textAlign:"center",fontFamily:"monospace",fontSize:10,fontWeight:600,color:p?"#4ade80":"#f87171",background:p?`rgba(34,197,94,${.03+i*.12})`:`rgba(239,68,68,${.03+i*.12})`}}>{P(y.return)}</td>);})}
+  <td key={y.year} style={{padding:"4px 3px",textAlign:"center",fontFamily:"monospace",fontSize:10,fontWeight:600,color:p?"var(--c4ade80)":"var(--cf87171)",background:p?`rgba(34,197,94,${.03+i*.12})`:`rgba(239,68,68,${.03+i*.12})`}}>{P(y.return)}</td>);})}
   </tr>
-  {pf?.allocs.length>0&&<tr><td colSpan={ar.yearly.length+1} style={{padding:"8px 8px 2px",fontSize:9,fontWeight:700,color:"#5a6488",textTransform:"uppercase",letterSpacing:.5,position:"sticky",left:0}}>Bestandteile</td></tr>}
+  {pf?.allocs.length>0&&<tr><td colSpan={ar.yearly.length+1} style={{padding:"8px 8px 2px",fontSize:9,fontWeight:700,color:"var(--c5a6488)",textTransform:"uppercase",letterSpacing:.5,position:"sticky",left:0}}>Bestandteile</td></tr>}
   {pf?.allocs.map(a=>{const x=getA(a.ticker);if(!x)return null;const rs=cache[a.ticker]||[];const lv=a.leverage||1;const st=startOf(x);const sy=st?+st.slice(0,4):null;return(
-  <tr key={a.ticker} style={{borderTop:"1px solid #111830"}}>
-  <td style={{padding:"4px 8px",fontSize:10,color:"#9aa1bd",position:"sticky",left:0,background:"#0d1225",zIndex:2,whiteSpace:"nowrap",maxWidth:190,overflow:"hidden",textOverflow:"ellipsis"}} title={x.n}>
-  <span style={{width:5,height:5,borderRadius:"50%",background:x.cl,display:"inline-block",marginRight:4}}/>{x.n} <span style={{color:"#4a5270"}}>{a.weight}%{lv>1?` · ${lv}×`:""}</span></td>
-  {ar.yearly.map((y,yi)=>{if(sy&&y.year<sy)return <td key={y.year} style={{textAlign:"center",fontSize:10,color:"#2a3460"}}>–</td>;
+  <tr key={a.ticker} style={{borderTop:"1px solid var(--c111830)"}}>
+  <td style={{padding:"4px 8px",fontSize:10,color:"var(--c9aa1bd)",position:"sticky",left:0,background:"var(--c0d1225)",zIndex:2,whiteSpace:"nowrap",maxWidth:190,overflow:"hidden",textOverflow:"ellipsis"}} title={x.n}>
+  <span style={{width:5,height:5,borderRadius:"50%",background:x.cl,display:"inline-block",marginRight:4}}/>{x.n} <span style={{color:"var(--c4a5270)"}}>{a.weight}%{lv>1?` · ${lv}×`:""}</span></td>
+  {ar.yearly.map((y,yi)=>{if(sy&&y.year<sy)return <td key={y.year} style={{textAlign:"center",fontSize:10,color:"var(--c2a3460)"}}>–</td>;
     let c=1;for(let m=yi*12;m<Math.min((yi+1)*12,rs.length);m++)c*=1+lv*(rs[m]||0)-(lv-1)*.04/12;const r=c-1;const p=r>=0;const i=Math.min(Math.abs(r)*2.5,1);return(
-  <td key={y.year} style={{padding:"3px",textAlign:"center",fontFamily:"monospace",fontSize:9,color:p?"#4ade80":"#f87171",background:p?`rgba(34,197,94,${.02+i*.09})`:`rgba(239,68,68,${.02+i*.09})`}}>{P(r)}</td>);})}
+  <td key={y.year} style={{padding:"3px",textAlign:"center",fontFamily:"monospace",fontSize:9,color:p?"var(--c4ade80)":"var(--cf87171)",background:p?`rgba(34,197,94,${.02+i*.09})`:`rgba(239,68,68,${.02+i*.09})`}}>{P(r)}</td>);})}
   </tr>);})}
   </tbody></table>
-  <div style={{padding:"6px 8px",fontSize:9,color:"#4a5270"}}>Bestandteile: Jahresrendite des einzelnen Assets (bei Hebel inkl. Hebel und Finanzierungskosten), ohne Rebalancing-Effekte. „–“ = Asset im Jahr noch nicht verfügbar.</div></div>}
+  <div style={{padding:"6px 8px",fontSize:9,color:"var(--c4a5270)"}}>Bestandteile: Jahresrendite des einzelnen Assets (bei Hebel inkl. Hebel und Finanzierungskosten), ohne Rebalancing-Effekte. „–“ = Asset im Jahr noch nicht verfügbar.</div></div>}
 
   {tab==="compare"&&(results.filter(r=>r.metrics.cagr!==undefined).length>1?
   <div style={{overflowX:"auto",...S.card,padding:0}}>
   <table style={{width:"100%",borderCollapse:"collapse",fontSize:12}}>
-  <thead><tr>{["Portfolio","CAGR","Vol","Sharpe","Sortino","Max DD","Calmar","Endwert"].map(h=>
-  <th key={h} style={{padding:"6px 8px",textAlign:"right",color:"#5a6488",fontSize:9,fontWeight:700}}>{h}</th>)}</tr></thead>
+  <thead><tr>{["Portfolio","CAGR","Vol","Sharpe","Sortino","Max DD","Calmar","Endwert",...(pr.tax?["Steuern"]:[])].map(h=>
+  <th key={h} style={{padding:"6px 8px",textAlign:"right",color:"var(--c5a6488)",fontSize:9,fontWeight:700}}>{h}</th>)}</tr></thead>
   <tbody>{results.filter(r=>r.metrics.cagr!==undefined).map(r=>
-  <tr key={r.id} style={{borderBottom:"1px solid #141c38"}}>
+  <tr key={r.id} style={{borderBottom:"1px solid var(--c141c38)"}}>
   <td style={{padding:"6px 8px",textAlign:"right",fontWeight:700}}><span style={{width:5,height:5,borderRadius:"50%",background:r.color,display:"inline-block",marginRight:4}}/>{r.name}</td>
-  {[P(r.metrics.cagr),P(r.metrics.vol),r.metrics.sharpe.toFixed(2),r.metrics.sortino.toFixed(2),P(r.metrics.maxDD),r.metrics.calmar.toFixed(2),$(r.metrics.endVal)].map((v,i)=>
-  <td key={i} style={{padding:"6px 8px",textAlign:"right",fontFamily:"monospace",color:["#06b6d4","","#a78bfa","#8b5cf6","#ef4444","#f59e0b",""][i]||"#e0e4f0"}}>{v}</td>)}
+  {[P(r.metrics.cagr),P(r.metrics.vol),r.metrics.sharpe.toFixed(2),r.metrics.sortino.toFixed(2),P(r.metrics.maxDD),r.metrics.calmar.toFixed(2),$(r.metrics.endVal),...(pr.tax?[$(r.metrics.taxPaid)]:[])].map((v,i)=>
+  <td key={i} style={{padding:"6px 8px",textAlign:"right",fontFamily:"monospace",color:["#06b6d4","","#a78bfa","#8b5cf6","#ef4444","#f59e0b","","#f97316"][i]||"var(--ce0e4f0)"}}>{v}</td>)}
   </tr>)}</tbody></table></div>
-  :<div style={{color:"#3a4468",fontSize:13,textAlign:"center",padding:20}}>Füge ein Vergleichsportfolio hinzu</div>)}
+  :<div style={{color:"var(--c3a4468)",fontSize:13,textAlign:"center",padding:20}}>Füge ein Vergleichsportfolio hinzu</div>)}
   </div>
   </div></div>
 
-  <footer style={{textAlign:"center",padding:"18px 16px",color:"#2a3050",fontSize:9,borderTop:"1px solid #0d1225",marginTop:16}}>
+  <footer style={{textAlign:"center",padding:"18px 16px",color:"var(--c2a3050)",fontSize:9,borderTop:"1px solid var(--c0d1225)",marginTop:16}}>
   BackTestPro · Simulierte Daten · Keine Anlageberatung · Vergangene Performance ≠ zukünftige Ergebnisse · Version {typeof __APP_VERSION__!=="undefined"?__APP_VERSION__:"dev"}</footer>
   </div>);
 }
