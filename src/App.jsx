@@ -176,9 +176,12 @@ function getAlloc(rule,m,sY,def,res){
   return def;
 }
 
-// Steuersatz in % je Wertpapier: eigener Wert (Feld tax) oder Standard: 26,375 % (Abgeltungsteuer + Soli),
-// physisches Gold und Krypto 0 % (nach einem Jahr Haltedauer steuerfrei)
-const taxOf=a=>{if(!a)return 26.375;if(a.tax!=null&&a.tax!=="")return +a.tax;const n=a.n||"";return a.c==="Crypto"||(/gold/i.test(n)&&!/miner|producer|minen/i.test(n))?0:26.375;};
+// Steuersatz in % je Wertpapier: eigener Wert (Feld tax) oder Standard: Aktien-ETFs 18,46 % (26,375 % mit 30 % Teilfreistellung),
+// Anleihen/Geldmarkt/Rohstoffe 26,375 %, physisches Gold und Krypto 0 % (nach einem Jahr Haltedauer steuerfrei)
+const NON_EQ=new Set(["Bonds","US Bonds","EM Bonds","Infl Bonds","Lev Bonds","High Yield","Float Rate","Geldmarkt","Convertibles","Rohstoffe"]);
+const taxOf=a=>{if(!a)return 26.375;if(a.tax!=null&&a.tax!=="")return +a.tax;const n=a.n||"";if(a.c==="Crypto"||(/gold/i.test(n)&&!/miner|producer|minen/i.test(n)))return 0;
+  return NON_EQ.has(a.c)?26.375:18.46;};
+// Kategorien ohne Aktien-Teilfreistellung (Anleihen, Geldmarkt, Rohstoffe): voller Satz
 const tagOf=a=>a?.g||a?.c||"";
 
 function sim(allocs,sY,eY,init,mo,cache,reb="none",rule=null,tx=null){
@@ -211,6 +214,8 @@ function sim(allocs,sY,eY,init,mo,cache,reb="none",rule=null,tx=null){
   };
   def.forEach(a=>{lev[a.t]=a.l;buy(a.t,a.w*init);});
   let curAlloc=def;
+  // Renditen zeitgewichtet: Sparraten zählen nicht als Gewinn (Index startet bei 1)
+  let prevVal=init,idx=1,idxPeak=1;
   let cashBucket=init*cashW(def);
   for(let m=0;m<months;m++){
     if(m%12===0)fbLeft=fb;
@@ -231,15 +236,16 @@ function sim(allocs,sY,eY,init,mo,cache,reb="none",rule=null,tx=null){
     for(const t in pos){const q=pos[t];if(q.v<=0)continue;const r=(cache[t]||[])[m]||0,l=lev[t]||1;q.v*=(1+l*r-(l-1)*borrow);if(q.v<0)q.v=0;}
     let val=Object.values(pos).reduce((s,q)=>s+q.v,0)+cashBucket;
     if(val<0)val=0;peak=Math.max(peak,val);
-    hist.push({date:new Date(sY,m,1),value:val,drawdown:peak>0?(val-peak)/peak:0});
+    const base=prevVal+mo,r=base>0?val/base-1:0;idx*=1+r;idxPeak=Math.max(idxPeak,idx);prevVal=val;
+    hist.push({date:new Date(sY,m,1),value:val,ret:r,idx,drawdown:idxPeak>0?(idx-idxPeak)/idxPeak:0});
   }
   const val=hist.length?hist[hist.length-1].value:init;
-  const ti=init+mo*months,yrs=eY-sY+1,cagr=val>0?Math.pow(val/Math.max(init,1),1/yrs)-1:0;
-  const rets=[];for(let i=1;i<hist.length;i++)rets.push(hist[i].value/hist[i-1].value-1);
+  const ti=init+mo*months,yrs=eY-sY+1,lastIdx=hist.length?hist[hist.length-1].idx:1,cagr=lastIdx>0?Math.pow(lastIdx,1/yrs)-1:-1;
+  const rets=hist.map(h=>h.ret);
   const avg=_.mean(rets)||0,vol=Math.sqrt(_.meanBy(rets,r=>(r-avg)**2)||0)*Math.sqrt(12);
   const neg=rets.filter(r=>r<0),dv=neg.length?Math.sqrt(_.meanBy(neg,r=>r**2))*Math.sqrt(12):0;
   const maxDD=_.min(hist.map(h=>h.drawdown))||0;
-  const yearly=[];for(let y=0;y<yrs;y++){let c=1;for(let i=y*12;i<Math.min((y+1)*12,months);i++){const p=i>0?hist[i-1].value:init;c*=hist[i].value/p;}yearly.push({year:sY+y,return:c-1});}
+  const yearly=[];for(let y=0;y<yrs;y++){let c=1;for(let i=y*12;i<Math.min((y+1)*12,months);i++)c*=1+hist[i].ret;yearly.push({year:sY+y,return:c-1});}
   return{hist,yearly,taxYear,metrics:{taxPaid,cagr,vol,sharpe:vol>0?(cagr-.02)/vol:0,sortino:dv>0?(cagr-.02)/dv:0,calmar:maxDD<0?cagr/Math.abs(maxDD):0,maxDD,endVal:val,invested:ti,profit:val-ti}};
 }
 
@@ -262,20 +268,19 @@ function optimize(assets,sY,eY,init,monthly,mode,reb,useLev=true,constraints=nul
     const lv=assets.map(()=>levOpts[Math.floor(rng()*levOpts.length)]);
     // Run identical simulation as sim()
     const wf=tw.map(w=>w/100);
-    let val=init,peak=val,maxDD=0;
+    let val=init,peak=val,maxDD=0,twr=1,tPeak=1;
     const mrets=[];
     for(let m=0;m<months;m++){
-      const prev=val;
-      val+=monthly;
+      val+=monthly;const prev=val;
       let mr=0;for(let a=0;a<n;a++){const r=rets[a][m]||0;mr+=wf[a]*(lv[a]*r-(lv[a]-1)*borrow);}
       val*=(1+mr);
       if(val<0)val=0;
       peak=Math.max(peak,val);
-      const dd=peak>0?(val-peak)/peak:0;
+      mrets.push(prev>0?val/prev-1:0);twr*=prev>0?val/prev:1;tPeak=Math.max(tPeak,twr);
+      const dd=tPeak>0?(twr-tPeak)/tPeak:0;
       if(dd<maxDD)maxDD=dd;
-      if(m>0)mrets.push(val/prev-1);
     }
-    const cagr=val>0?Math.pow(val/Math.max(init,1),1/yrs)-1:0;
+    const cagr=twr>0?Math.pow(twr,1/yrs)-1:-1;
     const avg=_.mean(mrets)||0,vol=Math.sqrt(_.meanBy(mrets,r=>(r-avg)**2)||0)*Math.sqrt(12);
     const score=mode==="maxReturn"?cagr:mode==="minDrawdown"?maxDD:vol>0?(cagr-.02)/vol:0;
     if(score>bestS){bestS=score;bestW=[...tw];bestL=[...lv];bestM={cagr,vol,maxDD,sharpe:vol>0?(cagr-.02)/vol:0,endVal:val};}
@@ -636,7 +641,7 @@ export default function App(){
   <label style={{display:"flex",alignItems:"center",gap:6,cursor:"pointer"}}><input type="checkbox" checked={!!pr.tax} onChange={e=>setPr(p=>({...p,tax:e.target.checked}))}/><span style={S.lbl}>Steuern beim Rebalancing</span></label>
   {pr.tax&&<><label style={{display:"flex",alignItems:"center",gap:5,fontSize:10,color:"var(--c7a84a8)"}}>Freibetrag/Jahr<input inputMode="numeric" value={pr.fb} onChange={e=>setPr(p=>({...p,fb:Math.max(0,parseInt(e.target.value.replace(/\D/g,""),10)||0)}))} style={{width:62,background:"var(--c080c1a)",border:"1px solid var(--c1a2240)",borderRadius:5,padding:"2px 6px",color:"var(--ce0e4f0)",fontSize:11,fontFamily:"monospace",outline:"none"}}/>€</label>
   {pf?.allocs.map(a=>{const x=getA(a.ticker);if(!x)return null;return <TaxInput key={a.ticker} asset={x} onSet={v=>patchAssets([x.t],{tax:v})}/>;})}
-  <span style={{fontSize:9,color:"var(--c4a5270)",flexBasis:"100%"}}>Verkaufsgewinne beim Umschichten werden mit dem Satz je Wertpapier besteuert (Standard 26,375 %, Gold und Bitcoin 0 %). Verluste kommen in einen Verlusttopf. Für Aktien-ETFs mit 30 % Teilfreistellung trägst du 18,46 % ein. Der Optimierer rechnet ohne Steuern.</span></>}
+  <span style={{fontSize:9,color:"var(--c4a5270)",flexBasis:"100%"}}>Verkaufsgewinne beim Umschichten werden mit dem Satz je Wertpapier besteuert (Standard: Aktien-ETFs 18,46 % wegen 30 % Teilfreistellung, Anleihen, Geldmarkt und Rohstoffe 26,375 %, Gold und Bitcoin 0 %). Verluste kommen in einen Verlusttopf. Der Optimierer rechnet ohne Steuern.</span></>}
   </div>
   </div>
 
